@@ -34,6 +34,7 @@ pub struct TaskView {
 
 #[derive(Default)]
 pub struct TaskFilter {
+    pub id: Option<i64>,
     pub project_ids: Option<Vec<i64>>,
     pub area: Option<String>,
     pub inbox: bool,
@@ -82,6 +83,9 @@ pub async fn tasks(
            FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
           WHERE t.deleted_at IS NULL",
     );
+    if let Some(id) = f.id {
+        qb.push(" AND t.id = ").push_bind(id);
+    }
     if let Some(ids) = &f.project_ids {
         if ids.is_empty() {
             qb.push(" AND 0");
@@ -397,6 +401,67 @@ pub async fn events_between(
         .collect())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct NoteHit {
+    pub slug: String,
+    pub title: String,
+    pub folder: String,
+    /// \u{1} and \u{2} surround each hit; the client escapes, then highlights.
+    pub snippet: String,
+}
+
+/// FTS5 query for what someone typed: the last word also matches as a prefix.
+fn fts_query(q: &str, any_word: bool) -> Option<String> {
+    let mut words: Vec<String> = q
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("\"{w}\""))
+        .collect();
+    words.last_mut()?.push('*');
+    Some(words.join(if any_word { " OR " } else { " " }))
+}
+
+/// Full-text search. Every word must match; with `loose`, any word will do
+/// when that finds nothing (a model's queries are wordier than a person's).
+pub async fn search_notes(
+    pool: &SqlitePool,
+    q: &str,
+    limit: i64,
+    loose: bool,
+) -> anyhow::Result<Vec<NoteHit>> {
+    for any_word in [false, true] {
+        let Some(fts) = fts_query(q, any_word) else {
+            return Ok(vec![]);
+        };
+        let rows = sqlx::query(
+            "SELECT n.slug, n.title, n.folder_path,
+                    snippet(notes_fts, 1, '\u{1}', '\u{2}', '…', 14) AS snip,
+                    (lower(n.title) = lower(?1)) AS exact, (instr(lower(n.title), lower(?1)) > 0) AS in_title,
+                    bm25(notes_fts, 8.0, 1.0) AS rank
+               FROM notes_fts JOIN notes n ON n.id = notes_fts.rowid
+              WHERE notes_fts MATCH ?2
+              ORDER BY exact DESC, in_title DESC, rank LIMIT ?3",
+        )
+        .bind(q.trim())
+        .bind(fts)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+        if !rows.is_empty() || !loose {
+            return Ok(rows
+                .iter()
+                .map(|r| NoteHit {
+                    slug: r.get("slug"),
+                    title: r.get("title"),
+                    folder: r.get("folder_path"),
+                    snippet: r.get::<Option<String>, _>("snip").unwrap_or_default(),
+                })
+                .collect());
+        }
+    }
+    Ok(vec![])
+}
+
 pub async fn setting(pool: &SqlitePool, key: &str) -> anyhow::Result<Option<String>> {
     Ok(
         sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
@@ -418,6 +483,23 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fts() {
+        assert_eq!(
+            fts_query("tokio act", false).as_deref(),
+            Some("\"tokio\" \"act\"*")
+        );
+        assert_eq!(
+            fts_query("tokio act", true).as_deref(),
+            Some("\"tokio\" OR \"act\"*")
+        );
+        assert_eq!(
+            fts_query("  \"; DROP --", false).as_deref(),
+            Some("\"DROP\"*")
+        );
+        assert_eq!(fts_query("--", false), None);
+    }
 
     #[test]
     fn due_labels() {

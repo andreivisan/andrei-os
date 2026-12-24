@@ -1,17 +1,17 @@
 {% extends "base.html" %}
 {% block content %}
 <header class="page-head">
-  <div class="tabs" role="navigation" aria-label="Views">
-    <a class="tab" href="/tasks" {% if view == "all" %}aria-current="page"{% endif %}>All</a>
-    <a class="tab" href="/tasks?view=today" {% if view == "today" %}aria-current="page"{% endif %}>Today</a>
-    <a class="tab" href="/tasks?view=inbox" {% if view == "inbox" %}aria-current="page"{% endif %}>Inbox</a>
-  </div>
   <h1 class="title">Tasks</h1>
+  <nav class="segmented" aria-label="Views">
+    <a href="/tasks" {% if view == "all" %}aria-current="page"{% endif %}>All</a>
+    <a href="/tasks?view=today" {% if view == "today" %}aria-current="page"{% endif %}>Today</a>
+    <a href="/tasks?view=inbox" {% if view == "inbox" %}aria-current="page"{% endif %}>Inbox</a>
+  </nav>
 </header>
 
-<form class="filters" method="get" action="/tasks">
+<form class="filters" method="get" action="/tasks" data-filters>
   <input type="hidden" name="view" value="{{ view }}">
-  <input type="search" name="q" value="{{ q }}" placeholder="Filter…" aria-label="Filter tasks">
+  <input type="search" name="q" value="{{ q }}" placeholder="Filter" aria-label="Filter tasks" autocomplete="off" data-focus-key="filter">
   <select name="status" aria-label="Status">
     <option value="open" {% if status == "open" %}selected{% endif %}>Open</option>
     {% for (k, l) in statuses %}<option value="{{ k }}" {% if status == *k %}selected{% endif %}>{{ l }}</option>{% endfor %}
@@ -31,21 +31,20 @@
     <option value="notes" {% if source == "notes" %}selected{% endif %}>Notes</option>
     <option value="app" {% if source == "app" %}selected{% endif %}>AndreiOS</option>
   </select>
-  <button class="btn" type="submit">Apply</button>
 </form>
 
-<section class="stack list">
-  <form class="add-row" data-add-task>
-    <input name="title" placeholder="Add a task{% if view == "today" %} for today{% endif %}" autocomplete="off" aria-label="New task">
-    {% if let Some(p) = preset_project %}<input type="hidden" name="project_id" value="{{ p }}">{% endif %}
-    {% if !preset_area.is_empty() %}<input type="hidden" name="area" value="{{ preset_area }}">{% endif %}
-    {% if view == "today" %}<input type="hidden" name="due_date" value="today">{% endif %}
-  </form>
+<section class="list">
   {% for t in tasks %}
     {% include "task_row.html" %}
   {% else %}
     <p class="empty">No tasks match.</p>
   {% endfor %}
-  <p class="meta">{{ tasks.len() }} tasks</p>
+  <form class="add-row" data-add-task>
+    <input name="title" placeholder="Add a task{% if view == "today" %} for today{% endif %}" autocomplete="off" aria-label="New task" data-focus-key="add">
+    {% if let Some(p) = preset_project %}<input type="hidden" name="project_id" value="{{ p }}">{% endif %}
+    {% if !preset_area.is_empty() %}<input type="hidden" name="area" value="{{ preset_area }}">{% endif %}
+    {% if view == "today" %}<input type="hidden" name="due_date" value="today">{% endif %}
+  </form>
 </section>
+{% if tasks.len() > 1 %}<p class="meta">{{ tasks.len() }} tasks</p>{% endif %}
 {% endblock %}

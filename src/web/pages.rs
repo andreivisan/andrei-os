@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 
 use askama::Template;
 use axum::extract::{Path, Query, State};
@@ -14,9 +15,9 @@ use super::queries::{
     self, EventView, NoteCard, ProjectView, TaskFilter, TaskView, project_family, setting, tasks,
 };
 use crate::model::{AREAS, STATUSES, area_label};
-use crate::render::{LinkIndex, MediaInfo, RenderCtx, TocEntry, render};
+use crate::render::{MediaInfo, RenderCtx, TocEntry, render};
 use crate::sync::notes::read_markdown;
-use crate::text::{match_key, slugify};
+use crate::text::{hash_hex, match_key, slugify};
 use crate::time::today;
 
 type PageResult = Result<Response, PageError>;
@@ -34,6 +35,10 @@ pub struct Layout {
     pub areas: Vec<(&'static str, &'static str)>,
     pub last_sync: String,
     pub sync_ok: bool,
+    /// The project being shown, 0 on other pages.
+    pub project: i64,
+    /// Changes with the stylesheet or script, so browsers can cache both forever.
+    pub assets: &'static str,
 }
 
 async fn layout(
@@ -41,11 +46,13 @@ async fn layout(
     active: &'static str,
     title: impl Into<String>,
 ) -> Result<Layout, PageError> {
-    let projects = queries::projects(&st.pool).await?;
-    let last: Option<(String, bool)> =
-        sqlx::query_as("SELECT finished_at, ok FROM sync_runs ORDER BY id DESC LIMIT 1")
-            .fetch_optional(&st.pool)
-            .await?;
+    let (projects, last) = tokio::try_join!(queries::projects(&st.pool), async {
+        let last: Option<(String, bool)> =
+            sqlx::query_as("SELECT finished_at, ok FROM sync_runs ORDER BY id DESC LIMIT 1")
+                .fetch_optional(&st.pool)
+                .await?;
+        Ok(last)
+    })?;
     let (last_sync, sync_ok) = match last {
         Some((at, ok)) => {
             let label = chrono::DateTime::parse_from_rfc3339(&at)
@@ -73,22 +80,43 @@ async fn layout(
             .collect(),
         last_sync,
         sync_ok,
+        project: 0,
+        assets: &ASSETS,
     })
 }
 
 // ------------------------------------------------------------------ static
 
-pub async fn styles() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("../../static/styles.css"),
-    )
+const STYLES: &str = include_str!("../../static/styles.css");
+const SCRIPT: &str = include_str!("../../static/app.js");
+static ASSETS: LazyLock<String> = LazyLock::new(|| hash_hex(&[STYLES, SCRIPT]));
+
+/// For addresses that change when their content does.
+pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+#[derive(Deserialize)]
+pub struct Version {
+    v: Option<String>,
 }
-pub async fn script() -> impl IntoResponse {
+
+fn asset(content_type: &'static str, body: &'static str, version: Option<String>) -> Response {
+    let current = version.as_deref() == Some(ASSETS.as_str());
+    let cache = if current { IMMUTABLE } else { "no-cache" };
     (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../../static/app.js"),
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, cache),
+        ],
+        body,
     )
+        .into_response()
+}
+
+pub async fn styles(Query(q): Query<Version>) -> Response {
+    asset("text/css; charset=utf-8", STYLES, q.v)
+}
+pub async fn script(Query(q): Query<Version>) -> Response {
+    asset("text/javascript; charset=utf-8", SCRIPT, q.v)
 }
 pub async fn favicon() -> impl IntoResponse {
     (
@@ -122,6 +150,8 @@ pub struct DashboardTpl {
     greeting: &'static str,
     date_label: String,
     tasks: Vec<TaskView>,
+    /// The next tasks with a date, after today.
+    coming_up: Vec<TaskView>,
     events: Vec<EventView>,
     upcoming: Vec<EventView>,
     focus: Option<Focus>,
@@ -140,7 +170,7 @@ pub async fn dashboard(State(st): State<AppState>) -> PageResult {
         12..=17 => "Good afternoon",
         _ => "Good evening",
     };
-    let tasks = tasks(
+    let today_tasks = tasks(
         &st.pool,
         &TaskFilter {
             today: Some(day),
@@ -149,6 +179,13 @@ pub async fn dashboard(State(st): State<AppState>) -> PageResult {
         day,
     )
     .await?;
+    let day_key = day.to_string();
+    let coming_up = tasks(&st.pool, &TaskFilter::default(), day)
+        .await?
+        .into_iter()
+        .filter(|t| t.status == "todo" && t.due_date.as_ref().is_some_and(|d| *d > day_key))
+        .take(5)
+        .collect();
     let events = queries::events_between(&st.pool, day, day, now.naive_local(), 50).await?;
     let upcoming = if events.iter().all(|e| e.all_day) {
         let next: Vec<EventView> = queries::events_between(
@@ -175,8 +212,9 @@ pub async fn dashboard(State(st): State<AppState>) -> PageResult {
     html(DashboardTpl {
         layout: layout(&st, "dashboard", "Dashboard").await?,
         greeting,
-        date_label: now.format("%a %-d %b").to_string().to_uppercase(),
-        tasks,
+        date_label: now.format("%A, %-d %B").to_string(),
+        tasks: today_tasks,
+        coming_up,
         events,
         upcoming,
         focus,
@@ -346,6 +384,7 @@ pub async fn project(State(st): State<AppState>, Path(slug): Path<String>) -> Pa
     html(ProjectTpl {
         layout: Layout {
             title: project.name.clone(),
+            project: project.id,
             ..lay
         },
         this_project: Some(project.id),
@@ -411,7 +450,7 @@ pub async fn tasks_page(State(st): State<AppState>, Query(q): Query<TasksQ>) -> 
         q: nonempty(&q.q),
         today: (view == "today").then_some(day),
         limit: Some(1000),
-        by_position: false,
+        ..Default::default()
     };
     let list = tasks(&st.pool, &f, day).await?;
     html(TasksTpl {
@@ -536,13 +575,8 @@ pub struct ArticleTpl {
     links_here_only: bool,
     can_focus: bool,
     is_focus: bool,
-}
-
-async fn link_index(st: &AppState) -> Result<LinkIndex, PageError> {
-    let rows: Vec<(String, String)> = sqlx::query_as("SELECT title, slug FROM notes")
-        .fetch_all(&st.pool)
-        .await?;
-    Ok(LinkIndex::new(&rows))
+    /// Written in AndreiOS, so it can be edited here.
+    editable: bool,
 }
 
 /// Notes linking to `key` (a title match key).
@@ -602,11 +636,11 @@ async fn article(st: AppState, slug: String, links_here_only: bool) -> PageResul
         };
         let back = backlinks(&st, &match_key(&title)).await?;
         let mut resp = html(ArticleTpl {
-            layout: layout(&st, "wiki", format!("Wiki: {title}")).await?,
+            layout: layout(&st, "wiki", title.clone()).await?,
             slug,
             title,
             html: "<p>This article has not been written yet. Create a note with this title in Apple Notes \
-                   (under AndreiOS) and it will appear here after the next sync.</p>"
+                   (under AndreiOS), or write it here.</p>"
                 .into(),
             toc: vec![],
             info: vec![],
@@ -616,12 +650,14 @@ async fn article(st: AppState, slug: String, links_here_only: bool) -> PageResul
             links_here_only,
             can_focus: false,
             is_focus: false,
+            editable: false,
         })?;
         *resp.status_mut() = StatusCode::NOT_FOUND;
         return Ok(resp);
     };
 
     let id: i64 = row.get("id");
+    let editable = row.get::<Option<String>, _>("apple_id").is_none();
     let title: String = row.get("title");
     let area: String = row.get("area");
     let folder: String = row.get("folder_path");
@@ -646,7 +682,7 @@ async fn article(st: AppState, slug: String, links_here_only: bool) -> PageResul
             transcript: tr.clone(),
         })
     };
-    let idx = link_index(&st).await?;
+    let idx = st.links().await?;
     let out = render(
         &md,
         &RenderCtx {
@@ -732,7 +768,7 @@ async fn article(st: AppState, slug: String, links_here_only: bool) -> PageResul
     info.push(InfoRow {
         key: "Source",
         links: vec![],
-        text: "Apple Notes".into(),
+        text: if editable { "AndreiOS" } else { "Apple Notes" }.into(),
     });
 
     let cats: Vec<(String, String)> = sqlx::query_as(
@@ -744,7 +780,7 @@ async fn article(st: AppState, slug: String, links_here_only: bool) -> PageResul
     let back = backlinks(&st, &row.get::<String, _>("title_key")).await?;
 
     html(ArticleTpl {
-        layout: layout(&st, "wiki", format!("Wiki: {title}")).await?,
+        layout: layout(&st, "wiki", title.clone()).await?,
         is_focus: focus.as_deref() == Some(&format!("note:{slug}")),
         can_focus: area == "learning",
         slug,
@@ -763,6 +799,7 @@ async fn article(st: AppState, slug: String, links_here_only: bool) -> PageResul
             .collect(),
         missing: false,
         links_here_only,
+        editable,
     })
 }
 
@@ -840,7 +877,7 @@ pub async fn wiki_home(State(st): State<AppState>) -> PageResult {
     html(WikiListTpl {
         layout: layout(&st, "wiki", "Wiki").await?,
         title: "Wiki".into(),
-        intro: format!("{count} articles from Apple Notes, linked to each other. Search with /."),
+        intro: format!("{count} articles, linked to each other."),
         sections,
         tab: "home",
         focus_value: String::new(),
@@ -873,7 +910,7 @@ pub async fn wiki_all(State(st): State<AppState>) -> PageResult {
     }
     let n: usize = by_letter.values().map(Vec::len).sum();
     html(WikiListTpl {
-        layout: layout(&st, "wiki", "Wiki: All articles").await?,
+        layout: layout(&st, "wiki", "All articles").await?,
         title: "All articles".into(),
         intro: format!("{n} articles."),
         sections: by_letter
@@ -968,6 +1005,7 @@ pub async fn wiki_category(State(st): State<AppState>, Path(key): Path<String>) 
 
 // ------------------------------------------------------------------ library
 
+#[derive(Clone)]
 pub struct Tile {
     pub id: i64,
     pub title: String,
@@ -976,11 +1014,12 @@ pub struct Tile {
     pub poster: Option<String>,
     pub score: Option<String>,
     pub status: Option<String>,
-    pub n: usize,
 }
 
 pub struct Shelf {
     pub title: String,
+    /// The list note the row comes from, if any.
+    pub href: Option<String>,
     pub tiles: Vec<Tile>,
     pub add_kind: Option<&'static str>,
 }
@@ -1022,7 +1061,8 @@ pub async fn library(State(st): State<AppState>, Query(q): Query<LibraryQ>) -> P
         .filter(|k| matches!(k.as_str(), "film" | "tv" | "book"))
         .unwrap_or_default();
     let rows = sqlx::query(
-        "SELECT id, kind, title, year, genres, creator, poster_path, status,
+        "SELECT id, kind, title, year, genres, creator, status,
+                poster_path || '?v=' || COALESCE(strftime('%s', meta_fetched_at), 0) AS poster,
                 COALESCE(user_score, note_score) AS score
            FROM library_items WHERE (? = '' OR kind = ?) ORDER BY created_at DESC, id DESC",
     )
@@ -1033,8 +1073,7 @@ pub async fn library(State(st): State<AppState>, Query(q): Query<LibraryQ>) -> P
     let total = rows.len();
     let tiles: Vec<(String, Tile)> = rows
         .iter()
-        .enumerate()
-        .map(|(i, r)| {
+        .map(|r| {
             let k: String = r.get("kind");
             let year: Option<String> = r.get("year");
             let genre: Option<String> = r
@@ -1053,18 +1092,58 @@ pub async fn library(State(st): State<AppState>, Query(q): Query<LibraryQ>) -> P
                     title: r.get("title"),
                     kind_label: kind_label(&k),
                     meta,
-                    poster: r.get("poster_path"),
+                    poster: r.get("poster"),
                     score: r.get::<Option<f64>, _>("score").map(fmt_score),
                     status: r.get("status"),
-                    n: i + 1,
                 },
             )
         })
         .collect();
 
+    // Collections ("Christmas Movies"), from list notes and subfolders.
+    let memberships = sqlx::query(
+        "SELECT c.item_id, c.coll_key, c.name, n.slug
+           FROM library_collections c
+           JOIN library_items i ON i.id = c.item_id
+           LEFT JOIN notes n ON n.id = c.note_id
+          ORDER BY c.name COLLATE NOCASE, c.coll_key, c.position, i.title COLLATE NOCASE",
+    )
+    .fetch_all(&st.pool)
+    .await?;
+    let by_id: HashMap<i64, Tile> = tiles.iter().map(|(_, t)| (t.id, t.clone())).collect();
+    let mut collections: Vec<Shelf> = Vec::new();
+    let mut collection_key = String::new();
+    let mut in_collection: HashSet<i64> = HashSet::new();
+    for r in &memberships {
+        // Items filtered out by the Films/TV/Books tab are not in `by_id`.
+        let Some(tile) = by_id.get(&r.get::<i64, _>("item_id")) else {
+            continue;
+        };
+        let key: String = r.get("coll_key");
+        if key != collection_key || collections.is_empty() {
+            collections.push(Shelf {
+                title: r.get("name"),
+                href: None,
+                tiles: Vec::new(),
+                add_kind: None,
+            });
+            collection_key = key;
+        }
+        let shelf = collections.last_mut().expect("pushed above");
+        if shelf.href.is_none() {
+            shelf.href = r
+                .get::<Option<String>, _>("slug")
+                .map(|s| format!("/wiki/{s}"));
+        }
+        in_collection.insert(tile.id);
+        shelf.tiles.push(tile.clone());
+    }
+
     let mut shelves = Vec::new();
     let mut tiles = tiles;
-    // Netflix-style rows: what you're in the middle of, your list, then by kind.
+    // Netflix-style rows: what you're in the middle of, your list, your
+    // collections, then everything else by kind. A title can be in several
+    // collections, so those rows don't consume tiles.
     let take = |tiles: &mut Vec<(String, Tile)>, f: &dyn Fn(&(String, Tile)) -> bool| {
         let (a, b): (Vec<_>, Vec<_>) = std::mem::take(tiles).into_iter().partition(|t| f(t));
         *tiles = b;
@@ -1076,6 +1155,7 @@ pub async fn library(State(st): State<AppState>, Query(q): Query<LibraryQ>) -> P
     if !cont.is_empty() {
         shelves.push(Shelf {
             title: "Continue".into(),
+            href: None,
             tiles: cont,
             add_kind: None,
         });
@@ -1084,22 +1164,27 @@ pub async fn library(State(st): State<AppState>, Query(q): Query<LibraryQ>) -> P
     if !want.is_empty() {
         shelves.push(Shelf {
             title: "My list".into(),
+            href: None,
             tiles: want,
             add_kind: None,
         });
     }
+    shelves.extend(collections);
+    let in_rows = take(&mut tiles, &|t| in_collection.contains(&t.1.id));
     for (k, label) in [("film", "Films"), ("tv", "TV shows"), ("book", "Books")] {
         if !kind.is_empty() && kind != k {
             continue;
         }
         let row = take(&mut tiles, &|t| t.0 == k);
-        let title = match (kind.is_empty(), k) {
-            (false, "book") => "Read".to_string(),
-            (false, _) => "Watched".to_string(),
-            _ => label.to_string(),
+        let shown_above = in_rows.iter().any(|t| t.kind_label == kind_label(k));
+        let title = if shown_above {
+            format!("Other {}", label.to_lowercase().replace("tv", "TV"))
+        } else {
+            label.to_string()
         };
         shelves.push(Shelf {
             title,
+            href: None,
             tiles: row,
             add_kind: Some(k),
         });
@@ -1145,7 +1230,8 @@ pub struct ItemTpl {
 
 pub async fn library_item(State(st): State<AppState>, Path(id): Path<i64>) -> PageResult {
     let r = sqlx::query(
-        "SELECT i.*, n.slug AS note_slug, n.rel_path FROM library_items i LEFT JOIN notes n ON n.id = i.note_id WHERE i.id = ?",
+        "SELECT i.*, n.slug AS note_slug, n.rel_path,
+                i.poster_path || '?v=' || COALESCE(strftime('%s', i.meta_fetched_at), 0) AS poster FROM library_items i LEFT JOIN notes n ON n.id = i.note_id WHERE i.id = ?",
     )
     .bind(id)
     .fetch_optional(&st.pool)
@@ -1159,7 +1245,7 @@ pub async fn library_item(State(st): State<AppState>, Path(id): Path<i64>) -> Pa
     let note_html = match r.get::<Option<String>, _>("rel_path") {
         Some(p) => {
             let md = read_markdown(&st.cfg.content_dir().join(p));
-            let idx = link_index(&st).await?;
+            let idx = st.links().await?;
             let none = |_: &str| None;
             let slug: Option<String> = r.get("note_slug");
             let out = render(
@@ -1207,7 +1293,7 @@ pub async fn library_item(State(st): State<AppState>, Path(id): Path<i64>) -> Pa
             Some(e) if e.starts_with("openlibrary") => "Open Library",
             _ => "",
         },
-        poster: r.get("poster_path"),
+        poster: r.get("poster"),
         score: score.map(fmt_score),
         score_value: user.map(fmt_score).unwrap_or_default(),
         score_from_note: user.is_none() && note.is_some(),

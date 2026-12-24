@@ -2,48 +2,117 @@
 //! static/app.js for edits (tasks, Kanban, library, settings).
 
 mod api;
+mod assistant;
 mod error;
 mod pages;
 pub mod queries;
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::Router;
 use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use sqlx::SqlitePool;
-use tokio::sync::{Mutex, RwLock};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 use tower_http::services::ServeDir;
-use tower_http::set_header::SetResponseHeaderLayer;
+use tower_http::set_header::{SetResponseHeader, SetResponseHeaderLayer};
 
-use crate::config::Config;
-use crate::sync::{self, SyncReport};
+use crate::assistant::Assistant;
+use crate::config::{Config, DEFAULT_PORT};
+use crate::render::LinkIndex;
+use crate::sync::{self, SyncCache, SyncReport};
+
+/// The wiki link index, with the hash of the titles it was built from.
+type CachedLinks = (u64, Arc<LinkIndex>);
 
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub pool: SqlitePool,
-    /// Serialises syncs (background loop, "Sync now", CLI-in-server).
-    pub sync_lock: Arc<Mutex<()>>,
-    pub last_sync: Arc<RwLock<Option<SyncReport>>>,
+    pub assistant: Arc<Assistant>,
+    /// Holding it also serialises syncs (background loop, "Sync now").
+    sync: Arc<Mutex<SyncCache>>,
+    links: Arc<std::sync::Mutex<Option<CachedLinks>>>,
 }
 
 impl AppState {
-    pub async fn run_sync(&self) -> SyncReport {
-        let _guard = self.sync_lock.lock().await;
-        let r = sync::run(&self.cfg, &self.pool).await;
-        *self.last_sync.write().await = Some(r.clone());
-        r
+    pub fn new(cfg: Config, pool: SqlitePool, chats: SqlitePool) -> anyhow::Result<Self> {
+        Ok(Self {
+            cfg: Arc::new(cfg),
+            pool,
+            assistant: Arc::new(Assistant::new(chats)?),
+            sync: Default::default(),
+            links: Default::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub async fn for_tests() -> (tempfile::TempDir, Self) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::from_env().unwrap();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.ensure_dirs().unwrap();
+        let chats = crate::db::open_chat(&cfg.chat_db_path()).await.unwrap();
+        let pool = crate::db::open_memory().await.unwrap();
+        (dir, Self::new(cfg, pool, chats).unwrap())
+    }
+
+    /// `force` reads every source again, changed or not.
+    pub async fn run_sync(&self, force: bool) -> SyncReport {
+        let mut cache = self.sync.lock().await;
+        if force {
+            *cache = SyncCache::default();
+        }
+        sync::run(&self.cfg, &self.pool, &mut cache).await
+    }
+
+    /// Titles of all notes, compiled for linking. Building it is the slow part
+    /// of rendering an article, so it is kept until a title or slug changes.
+    /// Keyed by the titles themselves: no writer can forget to invalidate it.
+    pub async fn links(&self) -> anyhow::Result<Arc<LinkIndex>> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT title, slug FROM notes ORDER BY id")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut h = DefaultHasher::new();
+        rows.hash(&mut h);
+        let key = h.finish();
+        let mut cache = self.links.lock().expect("no panics while held");
+        if let Some((k, index)) = cache.as_ref()
+            && *k == key
+        {
+            return Ok(index.clone());
+        }
+        let index = Arc::new(LinkIndex::new(&rows));
+        *cache = Some((key, index.clone()));
+        Ok(index)
     }
 }
 
+/// Everything comes from this server. In particular no remote images: a note
+/// or a model's answer could otherwise leak text through an image address.
+const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
+                   object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
 pub fn router(state: AppState) -> Router {
     let media = ServeDir::new(state.cfg.media_dir());
-    let posters = ServeDir::new(state.cfg.posters_dir());
+    // Poster addresses carry a version (`?v=`), so they never go stale.
+    let posters = SetResponseHeader::overriding(
+        ServeDir::new(state.cfg.posters_dir()),
+        header::CACHE_CONTROL,
+        |r: &axum::http::Response<_>| {
+            r.status()
+                .is_success()
+                .then(|| HeaderValue::from_static(pages::IMMUTABLE))
+        },
+    );
     Router::new()
         .route("/", get(pages::dashboard))
         .route("/projects", get(pages::projects_index))
@@ -68,6 +137,23 @@ pub fn router(state: AppState) -> Router {
             "/api/tasks/{id}",
             patch(api::update_task).delete(api::delete_task),
         )
+        .route("/api/tasks/{id}/restore", post(api::restore_task))
+        .route("/api/notes", post(api::create_note))
+        .route(
+            "/api/notes/{slug}",
+            get(api::get_note)
+                .put(api::update_note)
+                .delete(api::delete_note),
+        )
+        .route("/api/assistant/models", get(assistant::models))
+        .route("/api/assistant/model", put(assistant::choose_model))
+        .route("/api/assistant/chat", post(assistant::chat))
+        .route("/api/assistant/chats", get(assistant::chats))
+        .route(
+            "/api/assistant/chats/{id}",
+            get(assistant::open_chat).delete(assistant::delete_chat),
+        )
+        .route("/api/assistant/undo/{step}", post(assistant::undo))
         .route("/api/search", get(api::search))
         .route("/api/sync", post(api::sync_now))
         .route("/api/settings/focus", post(api::set_focus))
@@ -92,6 +178,16 @@ pub fn router(state: AppState) -> Router {
         .layer(SetResponseHeaderLayer::overriding(
             header::REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CSP),
+        ))
+        // Always ask again (a 304 costs nothing on localhost) unless the
+        // handler knows better.
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
         ))
         .with_state(state)
 }
@@ -151,13 +247,43 @@ async fn guard(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-pub async fn serve(cfg: Config, pool: SqlitePool) -> anyhow::Result<()> {
-    let state = AppState {
-        cfg: Arc::new(cfg),
-        pool,
-        sync_lock: Arc::new(Mutex::new(())),
-        last_sync: Arc::new(RwLock::new(None)),
-    };
+/// Listen where told to, or on the first free port from `DEFAULT_PORT` up: the
+/// background copy usually has the first one already.
+async fn listen(bind: Option<&str>) -> anyhow::Result<TcpListener> {
+    if let Some(addr) = bind {
+        return TcpListener::bind(addr).await.with_context(|| {
+            format!("cannot listen on {addr} (pick another with --port or ANDREIOS_BIND)")
+        });
+    }
+    for port in DEFAULT_PORT..DEFAULT_PORT + 50 {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => {
+                if port != DEFAULT_PORT {
+                    tracing::info!(
+                        "port {DEFAULT_PORT} is taken (probably by AndreiOS in the background), using {port}"
+                    );
+                }
+                return Ok(l);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!(
+        "no free port between {DEFAULT_PORT} and {}",
+        DEFAULT_PORT + 49
+    )
+}
+
+pub async fn serve(
+    cfg: Config,
+    pool: SqlitePool,
+    chats: SqlitePool,
+    open_browser: bool,
+) -> anyhow::Result<()> {
+    // First of all, so a taken port is reported before any work starts.
+    let listener = listen(cfg.bind.as_deref()).await?;
+    let state = AppState::new(cfg, pool, chats)?;
 
     // Background sync: once at startup, then every N minutes.
     if state.cfg.sync_interval_mins > 0 {
@@ -168,7 +294,7 @@ pub async fn serve(cfg: Config, pool: SqlitePool) -> anyhow::Result<()> {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                let r = st.run_sync().await;
+                let r = st.run_sync(false).await;
                 if r.ok {
                     tracing::info!("sync ok: {}", r.lines.join("; "));
                 } else {
@@ -178,9 +304,13 @@ pub async fn serve(cfg: Config, pool: SqlitePool) -> anyhow::Result<()> {
         });
     }
 
-    let addr = state.cfg.bind.clone();
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("AndreiOS on http://{addr}");
+    let url = format!("http://{}", listener.local_addr()?);
+    tracing::info!("AndreiOS on {url}");
+    if open_browser {
+        let _ = tokio::process::Command::new("/usr/bin/open")
+            .arg(&url)
+            .spawn();
+    }
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown())
         .await?;
@@ -193,7 +323,17 @@ async fn shutdown() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_local_host;
+    use super::{is_local_host, listen};
+
+    #[tokio::test]
+    async fn a_taken_port_is_skipped_but_an_explicit_one_is_an_error() {
+        let first = listen(None).await.unwrap();
+        let second = listen(None).await.unwrap();
+        assert_ne!(first.local_addr().unwrap(), second.local_addr().unwrap());
+        let taken = first.local_addr().unwrap().to_string();
+        let e = listen(Some(&taken)).await.unwrap_err();
+        assert!(e.to_string().contains(&taken));
+    }
 
     #[test]
     fn hosts() {

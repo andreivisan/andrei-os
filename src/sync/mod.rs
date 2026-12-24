@@ -8,6 +8,9 @@ pub mod notes;
 pub mod reminders;
 pub mod tasks;
 
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
@@ -24,39 +27,126 @@ pub struct SyncReport {
     pub errors: Vec<String>,
 }
 
-pub async fn run(cfg: &Config, pool: &SqlitePool) -> SyncReport {
+/// (file, size, modified) of a source's database files. SQLite writes land in
+/// the -wal file first, so that one counts too.
+type Fingerprint = Vec<(PathBuf, u64, SystemTime)>;
+
+/// What each source looked like after it was last read successfully. A source
+/// that still looks the same is skipped: most of the 96 syncs a day find
+/// nothing new.
+#[derive(Default)]
+pub struct SyncCache {
+    notes: Option<Fingerprint>,
+    reminders: Option<Fingerprint>,
+    /// With the day, because the imported window moves with it.
+    calendar: Option<(Fingerprint, chrono::NaiveDate)>,
+}
+
+fn fingerprint(files: impl IntoIterator<Item = PathBuf>) -> Fingerprint {
+    let mut f: Fingerprint = files
+        .into_iter()
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok()?;
+            Some((p, m.len(), m.modified().ok()?))
+        })
+        .collect();
+    f.sort();
+    f
+}
+
+fn database(db: &Path) -> Fingerprint {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    fingerprint([db.to_path_buf(), wal.into()])
+}
+
+fn databases_in(dir: &Path) -> Fingerprint {
+    fingerprint(
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let name = p.to_string_lossy();
+                name.ends_with(".sqlite") || name.ends_with(".sqlite-wal")
+            }),
+    )
+}
+
+/// An unreadable source has no files to compare, and is never "unchanged":
+/// reading it has to fail visibly every time.
+fn unchanged<T: PartialEq>(now: &T, files: &Fingerprint, last: Option<&T>) -> bool {
+    !files.is_empty() && last == Some(now)
+}
+
+pub async fn run(cfg: &Config, pool: &SqlitePool, cache: &mut SyncCache) -> SyncReport {
     let mut r = SyncReport {
         started_at: now_iso(),
         ..Default::default()
     };
 
-    match notes::sync(cfg, pool).await {
-        Ok(n) => {
-            r.lines.push(format!(
-                "Notes: {} notes, {} projects, {} checklist tasks, {} library items",
-                n.notes, n.projects, n.tasks, n.library
-            ));
-            r.warnings.extend(n.warnings);
-        }
-        Err(e) => r.errors.push(format!("Notes: {e:#}")),
+    if let Err(e) = crate::service::notes::repair_slugs(pool).await {
+        r.warnings.push(format!("Notes: {e}"));
     }
-    match reminders::sync(cfg, pool).await {
-        Ok(n) => {
-            r.lines.push(format!(
-                "Reminders: {} read, {} new, {} updated, {} written back",
-                n.seen, n.inserted, n.updated, n.written_back
-            ));
-            r.warnings.extend(n.warnings);
+
+    // Fingerprints are taken before reading: a change made meanwhile is then
+    // picked up by the next sync instead of being missed.
+    let now = database(&cfg.notes_db);
+    if unchanged(&now, &now, cache.notes.as_ref()) {
+        r.lines.push("Notes: no changes".into());
+    } else {
+        // Reminders are routed to projects, which come from Notes folders.
+        cache.reminders = None;
+        cache.notes = None;
+        match notes::sync(cfg, pool).await {
+            Ok(n) => {
+                cache.notes = Some(now);
+                r.lines.push(format!(
+                    "Notes: {} notes, {} projects, {} checklist tasks, {} library items",
+                    n.notes, n.projects, n.tasks, n.library
+                ));
+                r.warnings.extend(n.warnings);
+            }
+            Err(e) => r.errors.push(format!("Notes: {e:#}")),
         }
-        Err(e) => r.errors.push(format!("Reminders: {e:#}")),
     }
-    match calendar::sync(cfg, pool).await {
-        Ok(n) => {
-            r.lines
-                .push(format!("Calendar: {} event occurrences", n.events));
-            r.warnings.extend(n.warnings);
+
+    // Completions made in the app are pushed even when nothing changed there.
+    let (written_back, warnings) = reminders::flush_writebacks(pool).await;
+    r.warnings.extend(warnings);
+    let now = databases_in(&cfg.reminders_stores);
+    if written_back == 0 && unchanged(&now, &now, cache.reminders.as_ref()) {
+        r.lines.push("Reminders: no changes".into());
+    } else {
+        cache.reminders = None;
+        match reminders::sync(cfg, pool).await {
+            Ok(n) => {
+                cache.reminders = Some(now);
+                r.lines.push(format!(
+                    "Reminders: {} read, {} new, {} updated, {} written back",
+                    n.seen, n.inserted, n.updated, written_back
+                ));
+            }
+            Err(e) => r.errors.push(format!("Reminders: {e:#}")),
         }
-        Err(e) => r.errors.push(format!("Calendar: {e:#}")),
+    }
+
+    let files = database(&cfg.calendar_db);
+    let now = (files.clone(), crate::time::today(cfg.tz));
+    if unchanged(&now, &files, cache.calendar.as_ref()) {
+        r.lines.push("Calendar: no changes".into());
+    } else {
+        cache.calendar = None;
+        match calendar::sync(cfg, pool).await {
+            Ok(n) => {
+                cache.calendar = Some(now);
+                r.lines
+                    .push(format!("Calendar: {} event occurrences", n.events));
+                r.warnings.extend(n.warnings);
+            }
+            Err(e) => r.errors.push(format!("Calendar: {e:#}")),
+        }
     }
     match audio::transcribe(cfg, pool, 10, false).await {
         Ok(n) => {
@@ -93,4 +183,26 @@ pub async fn run(cfg: &Config, pool: &SqlitePool) -> SyncReport {
         .execute(pool)
         .await;
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_is_skipped_only_while_its_files_are_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.sqlite");
+        assert!(!unchanged(&database(&db), &database(&db), Some(&vec![])));
+
+        std::fs::write(&db, "x").unwrap();
+        let before = database(&db);
+        assert!(!unchanged(&before, &before, None));
+        assert!(unchanged(&database(&db), &database(&db), Some(&before)));
+
+        std::fs::write(dir.path().join("a.sqlite-wal"), "y").unwrap();
+        let now = database(&db);
+        assert!(!unchanged(&now, &now, Some(&before)));
+        assert_eq!(databases_in(dir.path()), now);
+    }
 }

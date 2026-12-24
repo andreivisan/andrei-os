@@ -1,40 +1,39 @@
 {% extends "base.html" %}
-{% block main_class %}main--library{% endblock %}
+{% block main_class %}content--wide{% endblock %}
 {% block content %}
 <header class="page-head">
-  <div class="tabs" role="navigation" aria-label="Show">
-    <a class="tab" href="/library" {% if kind.is_empty() %}aria-current="page"{% endif %}>All</a>
-    <a class="tab" href="/library?kind=film" {% if kind == "film" %}aria-current="page"{% endif %}>Films</a>
-    <a class="tab" href="/library?kind=tv" {% if kind == "tv" %}aria-current="page"{% endif %}>TV shows</a>
-    <a class="tab" href="/library?kind=book" {% if kind == "book" %}aria-current="page"{% endif %}>Books</a>
-  </div>
-  <div class="page-head__row">
-    <h1 class="title">Library</h1>
-    <span class="meta">{{ total }} titles</span>
-  </div>
-  {% if tmdb_missing %}
-  <p class="meta">Films and TV shows need a free TMDB API key for posters and details (see README). Books use Open Library.</p>
-  {% endif %}
+  <h1 class="title">Library</h1>
+  <nav class="segmented" aria-label="Show">
+    <a href="/library" {% if kind.is_empty() %}aria-current="page"{% endif %}>All</a>
+    <a href="/library?kind=film" {% if kind == "film" %}aria-current="page"{% endif %}>Films</a>
+    <a href="/library?kind=tv" {% if kind == "tv" %}aria-current="page"{% endif %}>TV shows</a>
+    <a href="/library?kind=book" {% if kind == "book" %}aria-current="page"{% endif %}>Books</a>
+  </nav>
+  <span class="meta">{{ total }} titles</span>
 </header>
+{% if tmdb_missing %}
+<p class="meta">Films and TV shows need a free TMDB API key for posters and details (see README). Books use Open Library.</p>
+{% endif %}
 
 {% for shelf in shelves %}
 {% if !shelf.tiles.is_empty() || shelf.add_kind.is_some() %}
 <section class="section">
-  <h2 class="label">{{ shelf.title }}</h2>
+  <h2 class="label">{% if let Some(h) = shelf.href %}<a class="shelf__link" href="{{ h }}">{{ shelf.title }}</a>{% else %}{{ shelf.title }}{% endif %}</h2>
   <div class="shelf">
     {% for t in shelf.tiles %}
     <a class="tile" href="/library/{{ t.id }}">
       <div class="tile__cover {% if t.poster.is_some() %}has-poster{% endif %}">
-        {% if let Some(p) = t.poster %}<img src="{{ p }}" alt="" loading="lazy">{% endif %}
-        <div class="tile__kind">{{ t.kind_label }}{% if let Some(s) = t.score %}<span class="tile__score">★ {{ s }}</span>{% endif %}</div>
-        {% if t.poster.is_none() %}<div class="tile__no">{{ "{:02}"|format(t.n) }}</div>{% endif %}
+        {% if let Some(p) = t.poster %}<img src="{{ p }}" alt="" loading="lazy" decoding="async">{% endif %}
+        <div class="tile__kind">{{ t.kind_label }}</div>
+        {% if let Some(s) = t.score %}<span class="tile__score">★ {{ s }}</span>{% endif %}
+        {% if t.poster.is_none() %}<div class="tile__name">{{ t.title }}</div>{% endif %}
       </div>
       <div class="tile__info">{{ t.title }}<span class="meta">{{ t.meta }}</span></div>
     </a>
     {% endfor %}
     {% if let Some(k) = shelf.add_kind %}
     <div class="tile">
-      <button class="tile__add" type="button" data-add-title="{{ k }}"><svg class="icon" aria-hidden="true" width="20" height="20" viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></svg>Add title</button>
+      <button class="tile__add" type="button" data-add-title="{{ k }}"><svg class="i"><use href="#i-plus"/></svg>Add title</button>
     </div>
     {% endif %}
   </div>
@@ -44,7 +43,7 @@
 
 <dialog id="title-dialog" class="dialog" aria-labelledby="title-dialog-h">
   <form method="dialog" class="dialog__form" data-title-form>
-    <h2 class="label" id="title-dialog-h">Add a title</h2>
+    <h2 class="dialog__title" id="title-dialog-h">Add a title</h2>
     <label class="field"><span>Kind</span>
       <select name="kind"><option value="film">Film</option><option value="tv">TV show</option><option value="book">Book</option></select>
     </label>

@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use andrei_os::{config::Config, db, sync};
 
@@ -10,12 +10,24 @@ use andrei_os::{config::Config, db, sync};
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
+    #[command(flatten)]
+    serve: ServeArgs,
+}
+
+#[derive(Args, Default)]
+struct ServeArgs {
+    /// Port on localhost [default: the first free one from 4000]
+    #[arg(long, short)]
+    port: Option<u16>,
+    /// Open the app in the browser
+    #[arg(long, short)]
+    open: bool,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the web app (default). Also syncs in the background.
-    Serve,
+    Serve(ServeArgs),
     /// Sync once from Apple Notes, Reminders and Calendar, then exit.
     Sync,
     /// Transcribe Notes audio recordings with Whisper (in-process, Metal).
@@ -36,14 +48,21 @@ async fn main() -> anyhow::Result<()> {
         // Plain text when stdout is a file (launchd log), colours in a terminal.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
-    let cfg = Config::from_env()?;
+    let cli = Cli::parse();
+    let mut cfg = Config::from_env()?;
     cfg.ensure_dirs()?;
     let pool = db::open(&cfg.db_path()).await?;
 
-    match Cli::parse().cmd.unwrap_or(Cmd::Serve) {
-        Cmd::Serve => andrei_os::web::serve(cfg, pool).await?,
+    match cli.cmd.unwrap_or(Cmd::Serve(cli.serve)) {
+        Cmd::Serve(args) => {
+            if let Some(port) = args.port {
+                cfg.bind = Some(format!("127.0.0.1:{port}"));
+            }
+            let chats = db::open_chat(&cfg.chat_db_path()).await?;
+            andrei_os::web::serve(cfg, pool, chats, args.open).await?
+        }
         Cmd::Sync => {
-            let r = sync::run(&cfg, &pool).await;
+            let r = sync::run(&cfg, &pool, &mut Default::default()).await;
             for l in &r.lines {
                 println!("{l}");
             }

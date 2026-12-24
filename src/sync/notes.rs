@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use sqlx::{Row, SqliteConnection, SqlitePool};
 
 use crate::apple::notes::markdown::{AttachmentRef, Converted, convert};
@@ -133,9 +135,12 @@ pub fn clean_link_title(t: &str) -> String {
         .filter_map(|sep| t.find(sep))
         .min()
         .map_or(t, |i| &t[..i]);
-    let author = regex::Regex::new(r"^\p{Lu}[\p{L}'’-]+, \p{Lu}[\p{L}.]*(?: \p{Lu}[\p{L}.]*)?$")
-        .expect("valid regex");
-    let isbn = regex::Regex::new(r"^[0-9Xx-]{10,17}$").expect("valid regex");
+    static AUTHOR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\p{Lu}[\p{L}'’-]+, \p{Lu}[\p{L}.]*(?: \p{Lu}[\p{L}.]*)?$")
+            .expect("valid regex")
+    });
+    static ISBN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[0-9Xx-]{10,17}$").expect("valid regex"));
     let noise = [
         "books",
         "bücher",
@@ -148,7 +153,7 @@ pub fn clean_link_title(t: &str) -> String {
         .split(": ")
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .filter(|p| !author.is_match(p) && !isbn.is_match(p))
+        .filter(|p| !AUTHOR.is_match(p) && !ISBN.is_match(p))
         .filter(|p| {
             !p.to_lowercase().starts_with("amazon.") && !noise.contains(&p.to_lowercase().as_str())
         })
@@ -334,13 +339,20 @@ pub async fn sync(cfg: &Config, pool: &SqlitePool) -> anyhow::Result<NotesReport
         });
     }
 
-    disambiguate(&mut docs);
+    // Slugs of notes written in AndreiOS are taken.
+    let app_slugs: HashSet<String> =
+        sqlx::query_scalar("SELECT slug FROM notes WHERE apple_id IS NULL")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    disambiguate(&mut docs, app_slugs);
 
     // ---- files
     write_files(&cfg.content_dir(), &docs)?;
 
     // ---- notes table
-    sqlx::query("UPDATE notes SET slug = 'tmp-' || id")
+    sqlx::query("UPDATE notes SET slug = 'tmp-' || id WHERE apple_id IS NOT NULL")
         .execute(&mut *tx)
         .await?;
     let mut ids: HashMap<String, i64> = HashMap::new();
@@ -373,11 +385,12 @@ pub async fn sync(cfg: &Config, pool: &SqlitePool) -> anyhow::Result<NotesReport
         ids.insert(d.apple_id.clone(), id);
     }
     // notes gone from Apple Notes
+    let present: HashSet<i64> = ids.values().copied().collect();
     let gone: Vec<i64> = sqlx::query_scalar("SELECT id FROM notes WHERE apple_id IS NOT NULL")
         .fetch_all(&mut *tx)
         .await?
         .into_iter()
-        .filter(|id| !ids.values().any(|v| v == id))
+        .filter(|id| !present.contains(id))
         .collect();
     for id in gone {
         sqlx::query("DELETE FROM notes WHERE id = ?")
@@ -387,11 +400,11 @@ pub async fn sync(cfg: &Config, pool: &SqlitePool) -> anyhow::Result<NotesReport
     }
 
     // ---- attachments
-    let mut seen_att = Vec::new();
+    let mut seen_att = HashSet::new();
     for d in &docs {
         let note_id = ids[&d.apple_id];
         for a in &d.attachments {
-            seen_att.push(a.apple_id.clone());
+            seen_att.insert(a.apple_id.clone());
             sqlx::query(
                 "INSERT INTO attachments (apple_id, note_id, kind, uti, source_path, media_path, url, title,
                                           transcript, transcript_source, transcribed_at)
@@ -493,7 +506,7 @@ pub async fn sync(cfg: &Config, pool: &SqlitePool) -> anyhow::Result<NotesReport
 }
 
 /// Deepest project folder containing `rel`.
-fn deepest_project(projects: &[(String, i64)], rel: &str) -> Option<i64> {
+pub fn deepest_project(projects: &[(String, i64)], rel: &str) -> Option<i64> {
     projects
         .iter()
         .filter(|(f, _)| rel == f || rel.starts_with(&format!("{f}/")))
@@ -563,7 +576,7 @@ async fn upsert_projects(
 }
 
 /// Unique display titles ("Architecture (HudAgents)") and slugs.
-fn disambiguate(docs: &mut [NoteDoc]) {
+fn disambiguate(docs: &mut [NoteDoc], mut used: HashSet<String>) {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for d in docs.iter() {
         *counts.entry(match_key(&d.title)).or_default() += 1;
@@ -587,7 +600,6 @@ fn disambiguate(docs: &mut [NoteDoc]) {
             .cmp(&docs[*b].created)
             .then(docs[*a].apple_id.cmp(&docs[*b].apple_id))
     });
-    let mut used = HashSet::new();
     for i in order {
         let base = {
             let s = slugify(&docs[i].title);

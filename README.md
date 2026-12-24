@@ -20,9 +20,16 @@ AndreiOS/
   Health/  Resources/  Admin/
   Interests/Books|Movies|TV Shows/
         one note per title  → library item (write "Score: 8/10" or "Status: reading" in it)
-        a note whose title starts with the folder name ("Books I read in 2023")
-                            → one library item per line or link
+        a list note: title contains Books / Movies / Films / Shows / Series
+                            ("Favourite Christmas Movies") → one item per line or link
+    Interests/Movies/Christmas/
+        everything inside   → the row "Christmas Movies" (a list note there can be titled just "Movies")
 ```
+
+Library rows: Continue, My list (to-watch / to-read), one row per collection
+(a subfolder, or a list note with a descriptive title), then the rest by kind.
+A title is one item however many lists mention it; adding a title that is
+already there opens it.
 
 Notes outside the `AndreiOS` folder are ignored (change with `ANDREIOS_NOTES_ROOT`).
 
@@ -48,33 +55,66 @@ Notes outside the `AndreiOS` folder are ignored (change with `ANDREIOS_NOTES_ROO
 - **Voice notes**: audio recordings in notes get a player and a transcript —
   Apple's own when available, otherwise Whisper, run in-process on the GPU
   (language auto-detected, so Romanian works too; Apple's transcriber has no Romanian).
+- **Assistant** (`⌘J`): talk to your second brain with a model that runs on
+  this Mac. See below.
+- **Notes written here**: "New note" in the wiki, or ask the assistant. They are
+  Markdown files owned by AndreiOS (`app-notes/`); Apple Notes is never written to.
+
+Keyboard: `⌘K` or `/` search and commands, `⌘J` assistant, `N` new task.
+
+## Assistant
+
+Start any local model server and pick a model in the panel. These are found on
+their own: Ollama, LM Studio, Jan, and anything OpenAI-compatible on port 8080
+or 8000 (llama.cpp, MLX, vLLM). Add others with `ANDREIOS_LLM_URLS`.
+
+```sh
+ollama pull <model>    # it needs tool calling to look things up or change them
+```
+
+Until you pick one, it uses the biggest model with tool calling that takes at
+most 60% of the memory. Small models (3-4 GB) are fine for questions, but make
+mistakes when changing things.
+
+It can search and read notes, list, add, change and delete tasks, read the
+calendar, write its own notes, and add or rate library titles. Every change is
+listed in the chat with an **Undo**. Completing a Reminders task still completes
+it in Reminders. Conversations stay in `chat.db`.
 
 ## Run it
 
 ```sh
-cargo run --release            # http://127.0.0.1:4000, syncs every 15 min
+cargo run --release            # first free port from 4000, syncs every 15 min
+cargo run --release -- --open  # and open it in the browser
+cargo run --release -- --port 4200
 cargo run --release -- sync    # one sync, then exit
 cargo run --release -- transcribe [--force]
 ```
+
+Port 4000 is usually taken by the background copy (below), so a second one
+moves to 4001 and prints the address. With `--port` or `ANDREIOS_BIND` it uses
+exactly that port, or stops with an error.
 
 The terminal you run it from needs **Full Disk Access** (System Settings →
 Privacy & Security) to read the Apple databases. The first time you tick a
 Reminders task, macOS asks to let AndreiOS control Reminders.
 
 Data lives in `~/Library/Application Support/AndreiOS/` (`andrei-os.db`,
-`content/` Markdown, `media/`, `posters/`).
+`content/` Markdown, `app-notes/`, `media/`, `posters/`, `chat.db`).
 
 ### Configuration (environment variables)
 
 | Variable | Default |
 |---|---|
 | `ANDREIOS_DATA_DIR` | `~/Library/Application Support/AndreiOS` |
-| `ANDREIOS_BIND` | `127.0.0.1:4000` |
+| `ANDREIOS_BIND` | first free port from `127.0.0.1:4000` |
 | `ANDREIOS_TZ` | `Europe/Bucharest` |
 | `ANDREIOS_SYNC_INTERVAL_MINS` | `15` (0 = off) |
 | `ANDREIOS_NOTES_ROOT` | `AndreiOS` |
 | `ANDREIOS_CALENDARS` | all except Birthdays, Siri suggestions, Scheduled Reminders; e.g. `Business,Life,Health & Fitness` |
 | `TMDB_API_KEY` | none — get a free key at themoviedb.org (v3 key or v4 read token) |
+| `ANDREIOS_LLM_URLS` | none: extra model servers, e.g. `http://127.0.0.1:9000,http://studio.local:11434` |
+| `ANDREIOS_LLM_CONTEXT` | `32768` tokens (Ollama only; more context takes more memory) |
 | `ANDREIOS_WHISPER_MODEL` | `<data>/models/ggml-large-v3-turbo.bin` |
 | `ANDREIOS_FFMPEG_BIN` | `/opt/homebrew/bin/ffmpeg` (falls back to macOS `afconvert`) |
 
@@ -112,8 +152,10 @@ The **Sync log** page in the app shows which sources are readable.
 
 The server only answers on localhost, refuses requests whose Host header is
 not local (DNS rebinding) and only accepts same-origin JSON for changes
-(CSRF). Raw HTML inside notes is shown as text, never executed. Apple
-databases are opened read-only.
+(CSRF). Raw HTML inside notes and model answers is shown as text, never
+executed, and a Content-Security-Policy blocks anything from other sites. Apple
+databases are opened read-only. The assistant only talks to the model servers
+listed above, and can only use its own fixed set of tools.
 
 ## Code map
 
@@ -122,9 +164,11 @@ src/apple/        readers for Apple's stores (read-only) + Reminders write-back
   notes/          protobuf body → Markdown, native tables (CRDT), transcripts
 src/sync/         sync engine: notes → Markdown files + index, reminders → tasks,
                   calendar → events, library metadata, whisper transcription
+src/service/      changes to tasks, notes and library, shared by the API and the assistant
+src/assistant/    model servers, tools, the conversation loop, chat history
 src/render.rs     Markdown → HTML (wiki links, auto-links, TOC, audio players)
 src/web/          Axum routes, pages (Askama templates), JSON API
-templates/ static/ migrations/
+templates/ static/ migrations/ migrations_chat/
 docs/apple-formats.md   the verified Apple storage formats
 ```
 

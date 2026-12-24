@@ -1,6 +1,7 @@
 {% extends "base.html" %}
+{% block main_class %}content--wide{% endblock %}
 {% block content %}
-<a class="meta crumb" href="/library{% if kind == "film" %}?kind=film{% else if kind == "tv" %}?kind=tv{% else %}?kind=book{% endif %}">← Library</a>
+<a class="meta crumb" href="/library?kind={{ kind }}">Library</a>
 <div class="title-page" data-item="{{ id }}">
   <div class="title-page__poster {% if poster.is_some() %}has-poster{% endif %}">
     {% if let Some(p) = poster %}<img src="{{ p }}" alt="Poster of {{ title }}">{% else %}<div class="tile__kind">{{ kind_label }}</div>{% endif %}
@@ -47,7 +48,7 @@
       <h2 class="label">My summary</h2>
       {% if let Some(h) = note_html %}
         <div class="article__body prose">{{ h|safe }}</div>
-        {% if let Some(s) = note_slug %}<a class="meta" href="/wiki/{{ s }}">Open the note →</a>{% endif %}
+        {% if let Some(s) = note_slug %}<a class="meta" href="/wiki/{{ s }}">Open the note</a>{% endif %}
       {% else %}
         <form data-summary-form class="stack">
           <textarea name="summary" rows="5" placeholder="What did you think?">{{ summary }}</textarea>
@@ -63,7 +64,7 @@
     </section>
     {% endif %}
 
-    {% if let Some(u) = link_url %}<a class="meta" href="{{ u }}" target="_blank" rel="noopener noreferrer">Saved link →</a>{% endif %}
+    {% if let Some(u) = link_url %}<a class="meta" href="{{ u }}" target="_blank" rel="noopener noreferrer">Saved link</a>{% endif %}
 
     <details class="fixmatch">
       <summary class="meta">{% if meta_status == "not_found" %}No match found — fix the lookup{% else if meta_status == "no_key" %}Needs a TMDB key for details{% else if meta_status == "error" %}Lookup failed — retry{% else %}Wrong poster or details?{% endif %}</summary>

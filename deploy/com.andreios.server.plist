@@ -27,8 +27,9 @@
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <!-- "Background" would throttle it: pages and search get 2-3x slower -->
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Interactive</string>
   <key>StandardOutPath</key>
   <string>/Users/YOUR_USER/Library/Logs/AndreiOS.log</string>
   <key>StandardErrorPath</key>

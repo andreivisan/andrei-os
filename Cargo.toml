@@ -11,6 +11,7 @@ chrono = "0.4.45"
 chrono-tz = "0.10.4"
 clap = { version = "4.6.7", features = ["derive"] }
 flate2 = "1.1.11"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 prost = "0.14.6"
 pulldown-cmark = "0.13.6"
 regex = "1.13.1"
@@ -31,3 +32,8 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

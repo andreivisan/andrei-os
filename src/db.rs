@@ -7,6 +7,21 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 /// Open (creating if needed) the app database and run migrations.
 pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
+    let pool = connect(path).await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    Ok(pool)
+}
+
+/// The assistant's conversations. A file of its own: it has its own migrations
+/// (a new one never locks an older AndreiOS out of the main database) and can
+/// be deleted without touching the second brain.
+pub async fn open_chat(path: &Path) -> anyhow::Result<SqlitePool> {
+    let pool = connect(path).await?;
+    sqlx::migrate!("./migrations_chat").run(&pool).await?;
+    Ok(pool)
+}
+
+async fn connect(path: &Path) -> anyhow::Result<SqlitePool> {
     let opts = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
@@ -18,7 +33,6 @@ pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
         .max_connections(8)
         .connect_with(opts)
         .await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
     Ok(pool)
 }
 

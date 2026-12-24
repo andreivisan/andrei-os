@@ -126,106 +126,271 @@ pub fn split_title(full: &str) -> (String, Option<String>) {
     }
 }
 
+/// Plural words that make a note in a library folder a list of titles.
+fn list_words(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "film" => &["movies", "films"],
+        "tv" => &["shows", "series"],
+        _ => &["books"],
+    }
+}
+
+/// How a note in a library folder is read.
+#[derive(Debug, PartialEq)]
+pub struct NoteRole {
+    pub kind: &'static str,
+    /// The note lists titles, one per line, instead of being about one title.
+    pub is_list: bool,
+    /// The library row ("collection") its title(s) appear in.
+    pub collection: Option<String>,
+}
+
+/// - A note is a list when its title contains the plural kind word anywhere
+///   ("Favourite Christmas Movies", "Books I read in 2023") or starts with
+///   the folder's name ("Reading list" in Interests/Reading).
+/// - A subfolder names a row: everything in Interests/Movies/Christmas goes
+///   to "Christmas Movies", including a list note titled just "Movies".
+/// - A list with a descriptive title names its own row, except top-level
+///   to-watch/to-read lists, which already make up "My list".
+pub fn note_role(rel_folder: &str, title: &str) -> Option<NoteRole> {
+    let kind = kind_for_folder(rel_folder)?;
+    let parts: Vec<&str> = rel_folder.split('/').collect();
+    let kind_folder = parts[1].trim();
+    let fkey = match_key(kind_folder);
+    let tkey = match_key(title);
+    let words = list_words(kind);
+    let is_list = title
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| words.contains(&match_key(w).as_str()))
+        || (!fkey.is_empty() && tkey.starts_with(&fkey));
+    // "Movies" alone says "this is a list", not which one.
+    let bare_title = tkey == fkey || words.contains(&tkey.as_str());
+    let sub = parts[2..]
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sub_row = (!sub.is_empty()).then(|| {
+        if match_key(&sub).ends_with(&fkey) {
+            sub.clone()
+        } else {
+            format!("{sub} {kind_folder}")
+        }
+    });
+    let collection = if is_list && !bare_title {
+        let my_list = sub_row.is_none() && status_from_list_title(title) == Some("want");
+        (!my_list).then(|| title.trim().to_string())
+    } else {
+        sub_row
+    };
+    Some(NoteRole {
+        kind,
+        is_list,
+        collection,
+    })
+}
+
+/// One library title, merged from every place it is mentioned.
+struct Entry {
+    kind: &'static str,
+    title: String,
+    lookup: Option<String>,
+    url: Option<String>,
+    status: Option<&'static str>,
+    score: Option<f64>,
+    note_id: Option<i64>,
+}
+
+/// Items and collections from the notes under Interests.
+///
+/// An item is a title (kind + normalised title), so a film that is in two
+/// lists, has its own note and was added in the app is one item in several
+/// rows. Its own note wins for title, score and status; lists fill the gaps.
 pub async fn sync_from_notes(
     conn: &mut SqliteConnection,
     docs: &[NoteDoc],
     ids: &HashMap<String, i64>,
 ) -> anyhow::Result<usize> {
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries: HashMap<String, Entry> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    // (item key, collection name, list note id, position in the row)
+    let mut memberships: Vec<(String, String, Option<i64>, i64)> = Vec::new();
     for d in docs {
-        let Some(kind) = kind_for_folder(&d.rel_folder) else {
+        let Some(role) = note_role(&d.rel_folder, &d.title) else {
             continue;
         };
-        let folder_name = d.rel_folder.split('/').nth(1).unwrap_or("");
         let note_id = ids.get(&d.apple_id).copied();
-        let is_list = match_key(&d.title).starts_with(&match_key(folder_name))
-            && !match_key(folder_name).is_empty();
-        // (source key, display title, lookup title, url, status, score)
-        type Item<'a> = (
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<&'a str>,
-            Option<f64>,
-        );
-        let items: Vec<Item<'_>> = if is_list {
-            let status = status_from_list_title(&d.title);
+        // (display title, lookup title, url)
+        let titles: Vec<(String, Option<String>, Option<String>)> = if role.is_list {
             list_items(&d.markdown)
                 .into_iter()
                 .map(|(full, url)| {
                     let (display, lookup) = split_title(&full);
-                    (
-                        format!("list:{}:{}", d.apple_id, match_key(&display)),
-                        display,
-                        lookup,
-                        url,
-                        status,
-                        None,
-                    )
+                    (display, lookup, url)
                 })
                 .collect()
         } else {
-            vec![(
-                format!("note:{}", d.apple_id),
-                d.title.clone(),
-                None,
-                None,
-                parse_status(&d.markdown),
-                parse_score(&d.markdown),
-            )]
+            vec![(d.title.trim().to_string(), None, None)]
         };
-        for (key, title, lookup, url, status, score) in items {
-            seen.insert(key.clone());
-            sqlx::query(
-                "INSERT INTO library_items (source_key, note_id, kind, title, lookup_title, status, note_score, link_url)
-                 VALUES (?,?,?,?,?,?,?,?)
-                 ON CONFLICT(source_key) DO UPDATE SET note_id=excluded.note_id, kind=excluded.kind,
-                    meta_status = CASE WHEN library_items.title <> excluded.title OR library_items.kind <> excluded.kind
-                                         OR COALESCE(library_items.lookup_title,'') <> COALESCE(excluded.lookup_title,'')
-                                       THEN 'pending' ELSE library_items.meta_status END,
-                    title=excluded.title, lookup_title=excluded.lookup_title,
-                    status=COALESCE(excluded.status, library_items.status),
-                    note_score=excluded.note_score, link_url=excluded.link_url",
-            )
-            .bind(&key)
-            .bind(if key.starts_with("note:") { note_id } else { None })
-            .bind(kind)
-            .bind(&title)
-            .bind(&lookup)
-            .bind(status)
-            .bind(score)
-            .bind(&url)
-            .execute(&mut *conn)
-            .await?;
+        for (pos, (title, lookup, url)) in titles.into_iter().enumerate() {
+            let tkey = match_key(&title);
+            if tkey.is_empty() {
+                continue;
+            }
+            let key = format!("title:{}:{tkey}", role.kind);
+            let e = entries.entry(key.clone()).or_insert_with(|| {
+                order.push(key.clone());
+                Entry {
+                    kind: role.kind,
+                    title: title.clone(),
+                    lookup: None,
+                    url: None,
+                    status: None,
+                    score: None,
+                    note_id: None,
+                }
+            });
+            if role.is_list {
+                e.lookup = e.lookup.take().or(lookup);
+                e.url = e.url.take().or(url);
+                e.status = e.status.or(status_from_list_title(&d.title));
+            } else {
+                e.title = title;
+                e.note_id = note_id;
+                e.score = parse_score(&d.markdown);
+                e.status = parse_status(&d.markdown).or(e.status);
+            }
+            if let Some(name) = &role.collection {
+                let list_note = if role.is_list { note_id } else { None };
+                memberships.push((key, name.clone(), list_note, pos as i64));
+            }
         }
     }
-    // Items whose note/line disappeared: delete, unless the user added data
-    // in the app, in which case keep them as app items.
-    let rows = sqlx::query("SELECT id, source_key, user_score, summary FROM library_items WHERE source_key IS NOT NULL")
+
+    // Existing rows by key, plus rows to adopt by title: older key formats
+    // and items added in the app. Adopting keeps scores, summaries, lookup
+    // fixes and fetched metadata.
+    let rows = sqlx::query("SELECT id, kind, title, source_key FROM library_items ORDER BY id")
         .fetch_all(&mut *conn)
         .await?;
+    let mut by_key: HashMap<String, i64> = HashMap::new();
+    let mut adoptable: HashMap<String, Vec<i64>> = HashMap::new();
+    for r in &rows {
+        let id: i64 = r.get("id");
+        match r.get::<Option<String>, _>("source_key") {
+            Some(k) if k.starts_with("title:") => {
+                by_key.insert(k, id);
+            }
+            _ => {
+                let kind: String = r.get("kind");
+                let title: String = r.get("title");
+                adoptable
+                    .entry(format!("title:{kind}:{}", match_key(&title)))
+                    .or_default()
+                    .push(id);
+            }
+        }
+    }
+
+    let mut item_ids: HashMap<&str, i64> = HashMap::new();
+    for key in &order {
+        let e = &entries[key];
+        let existing = by_key.get(key).copied().or_else(|| {
+            adoptable
+                .get_mut(key)
+                .and_then(|v| (!v.is_empty()).then(|| v.remove(0)))
+        });
+        let id = match existing {
+            Some(id) => {
+                // SET expressions see the row's old values, so the CASE
+                // compares against the previous title/kind/lookup.
+                sqlx::query(
+                    "UPDATE library_items SET source_key = ?, note_id = ?, kind = ?,
+                        meta_status = CASE WHEN title <> ? OR kind <> ?
+                                             OR COALESCE(lookup_title,'') <> COALESCE(?,'')
+                                           THEN 'pending' ELSE meta_status END,
+                        title = ?, lookup_title = ?, status = COALESCE(?, status),
+                        note_score = ?, link_url = ?
+                      WHERE id = ?",
+                )
+                .bind(key)
+                .bind(e.note_id)
+                .bind(e.kind)
+                .bind(&e.title)
+                .bind(e.kind)
+                .bind(&e.lookup)
+                .bind(&e.title)
+                .bind(&e.lookup)
+                .bind(e.status)
+                .bind(e.score)
+                .bind(&e.url)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+                id
+            }
+            None => {
+                sqlx::query_scalar(
+                    "INSERT INTO library_items (source_key, note_id, kind, title, lookup_title, status, note_score, link_url)
+                     VALUES (?,?,?,?,?,?,?,?) RETURNING id",
+                )
+                .bind(key)
+                .bind(e.note_id)
+                .bind(e.kind)
+                .bind(&e.title)
+                .bind(&e.lookup)
+                .bind(e.status)
+                .bind(e.score)
+                .bind(&e.url)
+                .fetch_one(&mut *conn)
+                .await?
+            }
+        };
+        item_ids.insert(key, id);
+    }
+
+    // Titles no longer in any note: delete, unless added in the app or given
+    // a score/summary there; those stay as app items.
+    let rows = sqlx::query(
+        "SELECT id, source_key, added_in_app, user_score, summary FROM library_items WHERE source_key IS NOT NULL",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     for r in rows {
         let key: String = r.get("source_key");
-        if seen.contains(&key) {
+        if entries.contains_key(&key) {
             continue;
         }
         let id: i64 = r.get("id");
-        let has_user_data = r.get::<Option<f64>, _>("user_score").is_some()
+        let keep = r.get::<i64, _>("added_in_app") != 0
+            || r.get::<Option<f64>, _>("user_score").is_some()
             || r.get::<Option<String>, _>("summary").is_some();
-        if has_user_data {
-            sqlx::query("UPDATE library_items SET source_key = NULL, note_id = NULL WHERE id = ?")
-                .bind(id)
-                .execute(&mut *conn)
-                .await?;
+        let sql = if keep {
+            "UPDATE library_items SET source_key = NULL, note_id = NULL WHERE id = ?"
         } else {
-            sqlx::query("DELETE FROM library_items WHERE id = ?")
-                .bind(id)
-                .execute(&mut *conn)
-                .await?;
-        }
+            "DELETE FROM library_items WHERE id = ?"
+        };
+        sqlx::query(sql).bind(id).execute(&mut *conn).await?;
     }
-    Ok(seen.len())
+
+    sqlx::query("DELETE FROM library_collections")
+        .execute(&mut *conn)
+        .await?;
+    for (key, name, note_id, pos) in &memberships {
+        sqlx::query(
+            "INSERT OR IGNORE INTO library_collections (item_id, coll_key, name, note_id, position)
+             VALUES (?,?,?,?,?)",
+        )
+        .bind(item_ids[key.as_str()])
+        .bind(match_key(name))
+        .bind(name)
+        .bind(note_id)
+        .bind(pos)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(entries.len())
 }
 
 // ------------------------------------------------------------------ metadata
@@ -559,6 +724,55 @@ async fn download(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_roles() {
+        let role = |f: &str, t: &str| note_role(f, t).map(|r| (r.kind, r.is_list, r.collection));
+        let row = |s: &str| Some(s.to_string());
+        // A subfolder names the row; a list titled just "Movies" is a list.
+        assert_eq!(
+            role("Interests/Movies/Christmas", "Movies"),
+            Some(("film", true, row("Christmas Movies")))
+        );
+        assert_eq!(
+            role("Interests/Movies/Christmas", "Klaus"),
+            Some(("film", false, row("Christmas Movies")))
+        );
+        assert_eq!(
+            role("Interests/Movies/Christmas Movies", "Klaus"),
+            Some(("film", false, row("Christmas Movies")))
+        );
+        // A descriptive list title names its own row, wherever it is.
+        assert_eq!(
+            role("Interests/Movies", "Favourite Christmas Movies"),
+            Some(("film", true, row("Favourite Christmas Movies")))
+        );
+        assert_eq!(
+            role("Interests/Books", "Books I read in 2023"),
+            Some(("book", true, row("Books I read in 2023")))
+        );
+        // Top-level to-read/to-watch lists are "My list", not a row of their own.
+        assert_eq!(
+            role("Interests/Books", "Books to check"),
+            Some(("book", true, None))
+        );
+        assert_eq!(
+            role("Interests/TV Shows", "Shows to watch"),
+            Some(("tv", true, None))
+        );
+        // One title per note.
+        assert_eq!(
+            role("Interests/Movies", "Home Alone"),
+            Some(("film", false, None))
+        );
+        assert_eq!(
+            role("Interests/TV Shows", "Severance"),
+            Some(("tv", false, None))
+        );
+        // Not a library folder.
+        assert_eq!(role("Interests/CS", "Movies"), None);
+        assert_eq!(role("Learning/Rust", "Books"), None);
+    }
 
     #[test]
     fn folders() {

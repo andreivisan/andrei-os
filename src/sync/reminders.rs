@@ -16,14 +16,13 @@ pub struct RemindersReport {
     pub seen: usize,
     pub inserted: usize,
     pub updated: usize,
-    pub written_back: usize,
-    pub warnings: Vec<String>,
 }
 
 /// Completed reminders older than this are not imported as new tasks.
 const RECENT_DONE_DAYS: i64 = 30;
 
-/// Push pending completion changes made in the app to Reminders.
+/// Push pending completion changes made in the app to Reminders. Runs before
+/// `sync`, so reading them back finds the app's state.
 pub async fn flush_writebacks(pool: &SqlitePool) -> (usize, Vec<String>) {
     let pending: Vec<(i64, String, String)> = match sqlx::query_as(
         "SELECT id, source_id, writeback FROM tasks WHERE source = 'reminders' AND writeback IS NOT NULL AND deleted_at IS NULL",
@@ -56,10 +55,6 @@ pub async fn flush_writebacks(pool: &SqlitePool) -> (usize, Vec<String>) {
 
 pub async fn sync(cfg: &Config, pool: &SqlitePool) -> anyhow::Result<RemindersReport> {
     let mut report = RemindersReport::default();
-    let (n, w) = flush_writebacks(pool).await;
-    report.written_back = n;
-    report.warnings.extend(w);
-
     let items = reminders::read_all(&cfg.reminders_stores, cfg.tz).await?;
     report.seen = items.len();
 
