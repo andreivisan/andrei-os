@@ -1,6 +1,8 @@
 <div class="row task {% if t.status == "done" %}is-done{% endif %}" data-task-id="{{ t.id }}" data-title="{{ t.title }}">
   <input type="checkbox" aria-label="Done: {{ t.title }}" data-task-toggle {% if t.status == "done" %}checked{% endif %}>
   <button type="button" class="row__text" data-task-open>{{ t.title }}{% if t.status == "doing" %}<span class="tag">Doing</span>{% endif %}{% if t.blocked.is_some() %}<span class="tag tag--warn">Blocked</span>{% endif %}</button>
+  {% if t.status != "done" %}<button type="button" class="ghost row__focus" data-focus-start aria-label="Focus on {{ t.title }}" title="Focus on this"><svg class="i"><use href="#i-play"/></svg></button>{% endif %}
+  {% if !t.focus_label().is_empty() %}<span class="meta row__sessions" title="Focus sessions"><svg class="i"><use href="#i-timer"/></svg>{{ t.focus_label() }}</span>{% endif %}
   {% if !t.due_label.is_empty() %}<span class="meta {% if t.overdue %}is-overdue{% endif %}">{{ t.due_label }}</span>{% endif %}
   <a class="meta row__ctx" href="{{ t.context_href }}">{{ t.context }}</a>
 </div>

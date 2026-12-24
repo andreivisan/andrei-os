@@ -411,6 +411,12 @@ fn task_json(t: &TaskView) -> Value {
     if let Some(b) = &t.blocked {
         v["blocked_by"] = json!(b);
     }
+    if !t.focus_label().is_empty() {
+        v["focus_sessions"] = json!(t.focus_label());
+    }
+    if t.files > 0 {
+        v["files"] = json!(t.files);
+    }
     if t.checks > 0 {
         v["checklist"] = json!(format!("{} of {} done", t.checks_done, t.checks));
     }
@@ -656,6 +662,7 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
                     column_id: card.column.map(|c| c.0),
                     sprint_id: card.sprint.flatten(),
                     points: a.number("points"),
+                    pomodoros: None,
                     labels: card.labels.unwrap_or_default(),
                     checklist: a.list("checklist").unwrap_or_default(),
                 },

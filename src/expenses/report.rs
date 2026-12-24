@@ -102,6 +102,42 @@ struct Paid {
     amount: i64,
 }
 
+/// Spent in the newest month that has begun, in the main currency: what `load`
+/// would say, without looking at every payment.
+pub async fn latest(
+    pool: &SqlitePool,
+    today: NaiveDate,
+) -> anyhow::Result<Option<(i64, String, Month)>> {
+    let currency: Option<String> = sqlx::query_scalar(
+        "SELECT currency FROM expenses GROUP BY currency ORDER BY count(*) DESC, currency LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let Some(currency) = currency else {
+        return Ok(None);
+    };
+    let (first, last): (String, String) =
+        sqlx::query_as("SELECT min(day), max(day) FROM expenses WHERE currency = ?")
+            .bind(&currency)
+            .fetch_one(pool)
+            .await?;
+    let month = |d: &str| d.get(..7).and_then(Month::parse);
+    let (Some(first), Some(last)) = (month(&first), month(&last)) else {
+        return Ok(None);
+    };
+    let m = last.min(Month::of(today).max(first));
+    let spent: Option<i64> = sqlx::query_scalar(
+        "SELECT sum(amount) FROM expenses JOIN expense_categories c ON c.id = category_id
+          WHERE currency = ? AND day >= ? AND day < ? AND c.kind = 'expense'",
+    )
+    .bind(&currency)
+    .bind(m.first_day().to_string())
+    .bind(m.plus(1).first_day().to_string())
+    .fetch_one(pool)
+    .await?;
+    Ok(Some((spent.unwrap_or(0), currency, m)))
+}
+
 /// None while there are no expenses at all.
 pub async fn load(
     pool: &SqlitePool,

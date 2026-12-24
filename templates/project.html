@@ -20,7 +20,7 @@
 
 {% if view == "board" %}
 <div class="board-tools">
-  <input type="search" class="glass-field" placeholder="Filter cards" aria-label="Filter cards" autocomplete="off" data-card-filter>
+  <input type="search" class="glass-field" placeholder="Filter cards" aria-label="Filter cards" autocomplete="off" data-card-filter data-focus-key="filter">
   {% for l in labels %}<button type="button" class="lab-toggle c-{{ l.color }}" data-label-filter="{{ l.id }}" aria-pressed="false">{{ l.name }}</button>{% endfor %}
   {% if !open_sprints.is_empty() %}
   <form action="/projects/{{ project.slug }}" data-filters>
@@ -41,13 +41,14 @@
 </div>
 <div class="board" data-board data-keep-scroll>
   {% for col in columns %}
-  <section class="column column--{{ col.status }}" data-drop="column_id" data-value="{{ col.id }}" data-column="{{ col.id }}" data-name="{{ col.name }}" data-status="{{ col.status }}" data-limit="{% if let Some(l) = col.limit %}{{ l }}{% endif %}" aria-label="{{ col.name }}">
+  <section class="column column--{{ col.status }}" data-drop="column_id" data-value="{{ col.id }}" data-column="{{ col.id }}" data-name="{{ col.name }}" data-status="{{ col.status }}" data-older="{{ col.older }}" data-limit="{% if let Some(l) = col.limit %}{{ l }}{% endif %}" aria-label="{{ col.name }}">
     <header class="column__head" draggable="true" data-column-head>
-      <h2 class="label">{{ col.name }}<span class="count {% if col.over() %}is-overdue{% endif %}" data-count {% if col.over() %}title="Over the limit: finish something first"{% endif %}>{{ col.cards.len() }}{% if let Some(l) = col.limit %} / {{ l }}{% endif %}</span></h2>
+      <h2 class="label">{{ col.name }}<span class="count {% if col.over() %}is-overdue{% endif %}" data-count {% if col.over() %}title="Over the limit: finish something first"{% endif %}>{{ col.total() }}{% if let Some(l) = col.limit %} / {{ l }}{% endif %}</span></h2>
       {% if !col.points.is_empty() %}<span class="meta">{{ col.points }} pt</span>{% endif %}
       <button type="button" class="ghost" data-column-edit aria-label="Edit column {{ col.name }}"><svg class="i"><use href="#i-more"/></svg></button>
     </header>
     <div class="column__cards" data-dropzone data-keep-scroll>
+      {% if col.older > 0 %}<a class="older" data-older-link href="/projects/{{ project.slug }}?all=true{% if !sprint.is_empty() %}&sprint={{ sprint }}{% endif %}">{{ col.older }} finished earlier</a>{% endif %}
       {% for t in col.cards %}{% include "card.html" %}{% endfor %}
     </div>
     <form class="add-row" data-add-task>
@@ -120,6 +121,7 @@
   <div class="tile-num"><span class="meta">Open cards</span><b>{{ p.open }}</b><span class="meta">{% if p.blocked.is_empty() %}none blocked{% else %}<span class="is-overdue">{{ p.blocked.len() }} blocked</span>{% endif %}</span></div>
   <div class="tile-num"><span class="meta">Finished in the last 7 days</span><b>{{ p.finished }}</b><span class="meta">{{ p.finished_before }} in the 7 before</span></div>
   <div class="tile-num"><span class="meta">From started to done</span><b>{{ p.cycle.as_deref().unwrap_or("–") }}</b><span class="meta">median, last 90 days</span></div>
+  <div class="tile-num"><span class="meta">Focused in the last 7 days</span><b>{{ p.focused }}</b><span class="meta">{{ p.sessions }} finished session{% if p.sessions != 1 %}s{% endif %}</span></div>
 </div>
 <div class="charts">
   {% if let Some(b) = p.burndown %}

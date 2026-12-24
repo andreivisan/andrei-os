@@ -32,6 +32,19 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 calamine = { version = "0.40", features = ["chrono"] }
 csv = "1.4"
 base64 = "0.23.1"
+# The version sqlx already brings in.
+sha2 = "0.10"
+percent-encoding = "2.3"
+
+# The timer's window outside the browser (src/widget): AppKit from Rust.
+objc2 = "0.6.5"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2-foundation = "0.3.2"
+objc2-app-kit = "0.3.2"
+objc2-quartz-core = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
 
 [dev-dependencies]
 tempfile = "3.27.0"

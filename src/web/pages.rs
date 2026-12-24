@@ -39,6 +39,8 @@ pub struct Layout {
     pub project: i64,
     /// Changes with the stylesheet or script, so browsers can cache both forever.
     pub assets: &'static str,
+    /// The focus timer, as JSON.
+    pub timer: String,
 }
 
 pub async fn layout(
@@ -46,13 +48,18 @@ pub async fn layout(
     active: &'static str,
     title: impl Into<String>,
 ) -> Result<Layout, PageError> {
-    let (projects, last) = tokio::try_join!(queries::projects(&st.pool), async {
+    let last = async {
         let last: Option<(String, bool)> =
             sqlx::query_as("SELECT finished_at, ok FROM sync_runs ORDER BY id DESC LIMIT 1")
                 .fetch_optional(&st.pool)
                 .await?;
         Ok(last)
-    })?;
+    };
+    let (projects, last, timer) = tokio::try_join!(
+        queries::projects(&st.pool),
+        last,
+        super::focus::state_json(st)
+    )?;
     let (last_sync, sync_ok) = match last {
         Some((at, ok)) => {
             let label = chrono::DateTime::parse_from_rfc3339(&at)
@@ -82,6 +89,7 @@ pub async fn layout(
         sync_ok,
         project: 0,
         assets: &ASSETS,
+        timer,
     })
 }
 
@@ -92,6 +100,8 @@ const STYLES: &str = include_str!("../../static/styles.css");
 const SCRIPTS: &[(&str, &str)] = &[
     ("app.js", include_str!("../../static/app.js")),
     ("board.js", include_str!("../../static/board.js")),
+    ("files.js", include_str!("../../static/files.js")),
+    ("focus.js", include_str!("../../static/focus.js")),
     ("expenses.js", include_str!("../../static/expenses.js")),
 ];
 static ASSETS: LazyLock<String> = LazyLock::new(|| {
@@ -183,22 +193,20 @@ pub async fn dashboard(State(st): State<AppState>) -> PageResult {
         12..=17 => "Good afternoon",
         _ => "Good evening",
     };
-    let today_tasks = tasks(
-        &st.pool,
-        &TaskFilter {
-            today: Some(day),
-            ..Default::default()
-        },
-        day,
-    )
-    .await?;
-    let day_key = day.to_string();
-    let coming_up = tasks(&st.pool, &TaskFilter::default(), day)
-        .await?
-        .into_iter()
-        .filter(|t| t.status == "todo" && t.due_date.as_ref().is_some_and(|d| *d > day_key))
-        .take(5)
-        .collect();
+    let due_today = TaskFilter {
+        today: Some(day),
+        ..Default::default()
+    };
+    let next = TaskFilter {
+        after: Some(day),
+        status: Some("todo".into()),
+        limit: Some(5),
+        ..Default::default()
+    };
+    let (today_tasks, coming_up) = tokio::try_join!(
+        tasks(&st.pool, &due_today, day),
+        tasks(&st.pool, &next, day)
+    )?;
     let events = queries::events_between(&st.pool, day, day, now.naive_local(), 50).await?;
     let upcoming = if events.iter().all(|e| e.all_day) {
         let next: Vec<EventView> = queries::events_between(
@@ -252,12 +260,16 @@ async fn learning_focus(
     )
     .fetch_all(&st.pool)
     .await?;
+    let chosen = setting(&st.pool, "learning_focus").await?;
+    // the ones worked on lately; a list of every article would only slow the page
     let notes = sqlx::query(
-        "SELECT slug, title FROM notes WHERE area = 'learning' ORDER BY title COLLATE NOCASE",
+        "SELECT slug, title FROM notes WHERE area = 'learning' AND (?1 = 'note:' || slug OR id IN
+            (SELECT id FROM notes WHERE area = 'learning' ORDER BY modified_at DESC LIMIT 60))
+          ORDER BY title COLLATE NOCASE",
     )
+    .bind(&chosen)
     .fetch_all(&st.pool)
     .await?;
-    let chosen = setting(&st.pool, "learning_focus").await?;
     let auto = chosen.is_none();
     let value = chosen.clone().or_else(|| {
         topics
@@ -1338,4 +1350,26 @@ pub async fn sync_log(State(st): State<AppState>) -> PageResult {
         runs,
         checks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// They share one scope: a name declared twice stops the second file from
+    /// running at all.
+    #[test]
+    fn scripts_do_not_declare_the_same_name() {
+        let declared =
+            regex::Regex::new(r"(?m)^(?:async function|function|const|let|class) (\w+)").unwrap();
+        let mut seen = HashMap::new();
+        for (file, source) in SCRIPTS {
+            for c in declared.captures_iter(source) {
+                if let Some(other) = seen.insert(c[1].to_string(), *file) {
+                    panic!("{} is declared in {other} and in {file}", &c[1]);
+                }
+            }
+        }
+        assert!(seen.len() > 100);
+    }
 }

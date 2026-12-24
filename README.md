@@ -45,6 +45,7 @@ Notes outside the `AndreiOS` folder are ignored (change with `ANDREIOS_NOTES_ROO
 - **Projects**: a Kanban board with a backlog, sprints and progress charts, the
   project's own notes, and related notes from Learning / Resources / Admin
   (linked, mentioning the project, or pinned). See below.
+- **Focus timer** (`F`): pomodoros on any task, or without one. See below.
 - **Expenses**: upload an Excel or CSV file and see what each category costs per
   month, what is above your usual, and where you can save. See below.
 - **Wiki**: Wikipedia-style articles with contents box, infobox, "what links
@@ -63,8 +64,9 @@ Notes outside the `AndreiOS` folder are ignored (change with `ANDREIOS_NOTES_ROO
 - **Notes written here**: "New note" in the wiki, or ask the assistant. They are
   Markdown files owned by AndreiOS (`app-notes/`); Apple Notes is never written to.
 
-Keyboard: `⌘K` or `/` search and commands, `⌘J` assistant, `N` new task. On a
-board: arrows walk between cards, `Shift` + arrows carry the card, `Enter` opens it.
+Keyboard: `⌘K` or `/` search and commands, `⌘J` assistant, `N` new task, `F`
+focus timer. On a board: arrows walk between cards, `Shift` + arrows carry the
+card, `Enter` opens it, `F` starts the timer on it.
 
 ## Boards
 
@@ -77,10 +79,37 @@ A board belongs to a top-level project; its sub-projects are on it too.
   change its meaning, because that would complete or reopen all of them.
 - **Cards**: labels, checklist, comments, due date, points, "blocked by", a history
   of moves, copy, archive. Changes save themselves.
+- **Files**: drop them on a card, paste with `⌘V`, or choose them in the open card.
+  Drop a picture on a column, or paste it anywhere, to start a new card with it.
+  The first picture is shown on the card; click it to look at it large. HEIC
+  photos and the first page of PDFs get a preview too. At most 250 MB per file.
 - **Backlog**: drag cards into sprints, type points, start and finish sprints.
   What is unfinished goes to the next sprint or back to the backlog.
 - **Progress**: burndown, cards finished per week, points per sprint, and the time
   from started to done.
+
+A "done" column shows the 40 cards finished last, with a link to the others.
+
+## Focus timer
+
+25 minutes of focus, 5 of break, and 15 after every fourth session; change it
+under "Settings". Start it from a card, a task row, the open card, or the button
+beside the assistant.
+
+- The server keeps the time, so it goes on when you change page or close the
+  window. When time is up macOS shows a banner and plays a sound.
+- The break starts by itself; the next session waits for you.
+- **Outside the browser**: when no AndreiOS page has the focus, the timer floats
+  above your other apps, on every desktop and beside full-screen windows. Drag it
+  anywhere; it remembers the place. Its button pauses, goes on or skips the break;
+  point at it for the cross (hide until you have been back in AndreiOS) and stop.
+  It never takes the keyboard from what you are doing. Switch it off under
+  "Settings". Needs macOS 26 or later.
+- A card shows its finished sessions, "2/4" if you planned four. Stopping early
+  logs the time (from one minute on), but not as a finished session.
+
+If no banner appears, allow notifications for Script Editor in System Settings →
+Notifications: macOS sends it in that name.
 
 ## Expenses
 
@@ -150,7 +179,8 @@ Privacy & Security) to read the Apple databases. The first time you tick a
 Reminders task, macOS asks to let AndreiOS control Reminders.
 
 Data lives in `~/Library/Application Support/AndreiOS/` (`andrei-os.db`,
-`content/` Markdown, `app-notes/`, `media/`, `posters/`, `chat.db`).
+`content/` Markdown, `app-notes/`, `files/` from cards, `media/`, `posters/`,
+`chat.db`).
 
 ### Configuration (environment variables)
 
@@ -163,6 +193,7 @@ Data lives in `~/Library/Application Support/AndreiOS/` (`andrei-os.db`,
 | `ANDREIOS_NOTES_ROOT` | `AndreiOS` |
 | `ANDREIOS_CALENDARS` | all except Birthdays, Siri suggestions, Scheduled Reminders; e.g. `Business,Life,Health & Fitness` |
 | `TMDB_API_KEY` | none — get a free key at themoviedb.org (v3 key or v4 read token) |
+| `ANDREIOS_NOTIFY` | `1` (0 = nothing outside the browser: no banner, sound or floating timer) |
 | `ANDREIOS_LLM_URLS` | none: extra model servers, e.g. `http://127.0.0.1:9000,http://studio.local:11434` |
 | `ANDREIOS_LLM_CONTEXT` | `32768` tokens (Ollama only; more context takes more memory) |
 | `ANDREIOS_WHISPER_MODEL` | `<data>/models/ggml-large-v3-turbo.bin` |
@@ -201,8 +232,9 @@ The **Sync log** page in the app shows which sources are readable.
 ## Security
 
 The server only answers on localhost, refuses requests whose Host header is
-not local (DNS rebinding) and only accepts same-origin JSON for changes
-(CSRF). Raw HTML inside notes and model answers is shown as text, never
+not local (DNS rebinding) and only accepts same-origin requests for changes
+(CSRF). Files on cards are recognised by their content, not their name; HTML and
+code are shown as text, and an SVG cannot run scripts. Raw HTML inside notes and model answers is shown as text, never
 executed, and a Content-Security-Policy blocks anything from other sites. Apple
 databases are opened read-only. The assistant only talks to the model servers
 listed above, and can only use its own fixed set of tools.
@@ -214,10 +246,12 @@ src/apple/        readers for Apple's stores (read-only) + Reminders write-back
   notes/          protobuf body → Markdown, native tables (CRDT), transcripts
 src/sync/         sync engine: notes → Markdown files + index, reminders → tasks,
                   calendar → events, library metadata, whisper transcription
-src/service/      changes to tasks, boards, notes, library and expenses, shared by
-                  the API and the assistant
+src/service/      changes to tasks, boards, files, the timer, notes, library and
+                  expenses, shared by the API and the assistant
 src/expenses/     spreadsheets → payments (table, detect), and the monthly report
 src/assistant/    model servers, tools, the conversation loop, chat history
+src/widget.rs     the floating timer: AppKit, in a process of its own that the
+                  server starts (`andrei-os widget`) and talks to over a pipe
 src/render.rs     Markdown → HTML (wiki links, auto-links, TOC, audio players)
 src/web/          Axum routes, pages (Askama templates), JSON API
 templates/ static/ migrations/ migrations_chat/

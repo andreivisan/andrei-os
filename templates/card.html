@@ -1,5 +1,6 @@
 <article class="task-card {% if t.status == "done" %}is-done{% endif %}" draggable="true" tabindex="0" data-card data-focus-key="card-{{ t.id }}"
    data-task-id="{{ t.id }}" data-title="{{ t.title }}" data-notes="{{ t.notes }}" data-labels="{% for l in t.labels %}{{ l.id }} {% endfor %}" aria-label="{{ t.title }}">
+  {% if let Some(c) = t.cover %}<img class="task-card__cover" src="/files/{{ c.hash }}/preview" width="{{ c.width }}" height="{{ c.height }}" alt="" loading="lazy" decoding="async" draggable="false">{% endif %}
   {% if !t.labels.is_empty() %}<span class="labels">{% for l in t.labels %}<span class="lab c-{{ l.color }}">{{ l.name }}</span>{% endfor %}</span>{% endif %}
   <span class="task-card__title">{{ t.title }}</span>
   {% if let Some(b) = t.blocked %}<span class="blocked"><svg class="i"><use href="#i-blocked"/></svg>{{ b }}</span>{% endif %}
@@ -9,6 +10,9 @@
     {% if !t.due_label.is_empty() %}<span class="{% if t.overdue %}is-overdue{% endif %}">{{ t.due_label }}</span>{% endif %}
     {% if t.checks > 0 %}<span title="Checklist"><svg class="i"><use href="#i-check"/></svg>{{ t.checks_done }}/{{ t.checks }}</span>{% endif %}
     {% if t.comments > 0 %}<span title="Comments"><svg class="i"><use href="#i-comment"/></svg>{{ t.comments }}</span>{% endif %}
+    {% if t.files > 0 %}<span title="Files"><svg class="i"><use href="#i-clip"/></svg>{{ t.files }}</span>{% endif %}
+    {% if !t.focus_label().is_empty() %}<span title="Focus sessions"><svg class="i"><use href="#i-timer"/></svg>{{ t.focus_label() }}</span>{% endif %}
     {% if t.points.is_some() %}<span class="points" title="Points">{{ t.points_label() }}</span>{% endif %}
   </span>
+  {% if t.status != "done" %}<button type="button" class="ghost task-card__focus" data-focus-start tabindex="-1" aria-label="Focus on {{ t.title }}" title="Focus on this (F)"><svg class="i"><use href="#i-play"/></svg></button>{% endif %}
 </article>

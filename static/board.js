@@ -11,9 +11,12 @@ const STATUS = [['todo', 'To do'], ['doing', 'Doing'], ['done', 'Done']];
 async function openTask({ id = null, ...d } = {}) {
   Object.assign(card, { id: id && Number(id), board: null, changed: false });
   card.pending.clear();
+  dropStaged();
   try {
-    if (id) { await loadCard(); } else { fillCard({ task: { title: d.title || '', notes: '', status: 'todo', project_id: d.project, area: d.area } }); }
+    if (id) { fillCard(await peek(id)); peeked.id = null; } else { fillCard({ task: { title: d.title || '', notes: '', status: 'todo', project_id: d.project, area: d.area } }); }
   } catch (err) { fail(err); return; }
+  if (d.column) { taskForm.elements.place.replaceChildren(el('option', { value: `column:${d.column.id}` }, d.column.name)); }
+  if (d.files) { takeFiles(d.files); }
   if (!taskDialog.open) { taskDialog.showModal(); }
   taskForm.scrollTop = 0;
   if (!id) { taskForm.elements.title.focus(); } else { document.activeElement.blur(); }
@@ -21,7 +24,7 @@ async function openTask({ id = null, ...d } = {}) {
 
 async function loadCard() { fillCard(await api('GET', `/api/tasks/${card.id}`)); }
 
-function fillCard({ task: t, board = null, column, checklist = [], log = [], archived = false, created = '' }) {
+function fillCard({ task: t, board = null, column, checklist = [], log = [], files = [], archived = false, created = '', focused = '' }) {
   const f = taskForm.elements;
   card.board = board;
   card.archived = archived;
@@ -36,6 +39,12 @@ function fillCard({ task: t, board = null, column, checklist = [], log = [], arc
   f.due_time.value = t.due_time || '';
   f.points.value = t.points ?? '';
   f.blocked.value = t.blocked || '';
+  f.pomodoros.value = t.pomodoros ?? '';
+  $('[data-card-sessions]').textContent = t.focused || 0;
+  $('[data-card-focused]').textContent = focused || '';
+  card.files = files;
+  showFiles();
+  showTimer(); // its button on this card
   const sprints = board?.sprints || [];
   f.sprint.replaceChildren(el('option', { value: '' }, 'None'), ...sprints.map((s) => el('option', { value: s.id }, s.name)));
   if (t.sprint_id && !sprints.some((s) => s.id === t.sprint_id)) { f.sprint.append(el('option', { value: t.sprint_id }, 'A finished one')); }
@@ -97,6 +106,7 @@ taskForm.addEventListener('change', async (e) => {
   const patch = {
     place: () => placePatch(value), target: () => targetPatch(value), points: () => ({ points: decimal(value) }),
     sprint: () => ({ sprint_id: Number(value) || null }), blocked: () => ({ blocked: value.trim() || null }),
+    pomodoros: () => ({ pomodoros: decimal(value) }),
     due_date: () => ({ due_date: value || null }), due_time: () => ({ due_time: value || null }),
   }[name]?.();
   if (!patch) { return; }
@@ -116,13 +126,19 @@ taskForm.addEventListener('submit', async (e) => {
     title: f.title.value, notes: f.notes.value, due_date: f.due_date.value || null, due_time: f.due_time.value || null,
     ...targetPatch(f.target.value), ...placePatch(f.place.value),
   };
-  try { await api('POST', '/api/tasks', body); taskDialog.close(); refresh(); } catch (err) { fail(err); }
+  try {
+    const { id } = await api('POST', '/api/tasks', body);
+    const files = card.files.map((s) => s.file);
+    taskDialog.close();
+    if (files.length) { await uploadAll(id, files); }
+    refresh();
+  } catch (err) { fail(err); }
 });
 taskDialog.addEventListener('close', async () => {
-  if (!card.id) { return; }
+  if (!card.id) { dropStaged(); return; }
   // a field that still has the cursor has not reported its change yet
-  const { blocked, points } = taskForm.elements;
-  if (document.activeElement === blocked || document.activeElement === points) { document.activeElement.blur(); }
+  const { blocked, points, pomodoros } = taskForm.elements;
+  if ([blocked, points, pomodoros].includes(document.activeElement)) { document.activeElement.blur(); }
   saveText();
   await card.saving;
   if (card.changed) { card.changed = false; refresh(); }
@@ -243,7 +259,7 @@ on('click', '[data-task-delete]', async () => {
 });
 
 on('click', '[data-task-open]', (e, b) => openTask({ id: b.closest('[data-task-id]').dataset.taskId }));
-on('click', '.task-card', (e, c) => openTask({ id: c.dataset.taskId }));
+on('click', '.task-card', (e, c) => { if (!e.target.closest('button, a')) { openTask({ id: c.dataset.taskId }); } });
 
 // ------------------------------------------------------------------ drag and drop
 // Anything with [data-card] can be dropped on a [data-drop] surface. That says
@@ -312,7 +328,7 @@ async function saveCardPlace(node) {
   const surface = node.closest('[data-drop]');
   const body = { [surface.dataset.drop]: Number(surface.dataset.value) || null, after: idOf(node.previousElementSibling), before: idOf(node.nextElementSibling) };
   $$('[data-column]').forEach((c) => {
-    const n = $$('[data-card]', c).length;
+    const n = $$('[data-card]', c).length + Number(c.dataset.older);
     $('[data-count]', c).textContent = c.dataset.limit ? `${n} / ${c.dataset.limit}` : n;
   });
   try { await api('PATCH', `/api/tasks/${node.dataset.taskId}`, body); } catch (err) { fail(err); }
@@ -329,6 +345,7 @@ document.addEventListener('keydown', (e) => {
   const at = e.target;
   if (!at.matches?.('[data-card]') || e.metaKey || e.ctrlKey || e.altKey) { return; }
   if (e.key === 'Enter') { e.preventDefault(); openTask({ id: at.dataset.taskId }); return; }
+  if (e.key === 'f') { e.preventDefault(); focusOn(at.dataset.taskId); return; }
   const step = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
   if (!step) { return; }
   e.preventDefault();
@@ -372,6 +389,8 @@ function filterCards() {
   if (input.value !== filter.text) { input.value = filter.text; }
   $$('[data-label-filter]').forEach((b) => b.setAttribute('aria-pressed', String(filter.labels.has(b.dataset.labelFilter))));
   const words = filter.text.toLowerCase().split(/\s+/).filter(Boolean);
+  const older = $('[data-older-link]');
+  if (older && (words.length || filter.labels.size)) { visit(older.getAttribute('href'), { replace: true }); return; } // look through all of them
   $$('[data-board] [data-card]').forEach((c) => {
     const text = `${c.dataset.title} ${c.dataset.notes}`.toLowerCase();
     const labels = c.dataset.labels.split(' ');

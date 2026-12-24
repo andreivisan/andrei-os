@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::error::ApiError;
+use super::queries::TaskFilter;
 use super::{AppState, queries};
 use crate::service::library::ItemPatch;
 use crate::service::tasks::{NewTask, TaskPatch};
@@ -90,10 +91,22 @@ pub struct SearchQ {
     /// Also search tasks and the library (the command palette does).
     #[serde(default)]
     all: bool,
+    /// Only tasks, to choose one: without a text, today's and the next ones.
+    #[serde(default)]
+    tasks: bool,
 }
 
 pub async fn search(State(st): State<AppState>, Query(q): Query<SearchQ>) -> ApiResult {
     let text = q.q.trim();
+    if q.tasks {
+        let f = TaskFilter {
+            q: Some(text.to_string()),
+            limit: Some(12),
+            ..Default::default()
+        };
+        let found = queries::tasks(&st.pool, &f, crate::time::today(st.cfg.tz)).await?;
+        return Ok(Json(json!({ "tasks": found })));
+    }
     if text.is_empty() {
         return Ok(Json(json!({ "results": [], "tasks": [], "titles": [] })));
     }
@@ -103,7 +116,7 @@ pub async fn search(State(st): State<AppState>, Query(q): Query<SearchQ>) -> Api
     }
     let tasks = queries::tasks(
         &st.pool,
-        &queries::TaskFilter {
+        &TaskFilter {
             q: Some(text.to_string()),
             limit: Some(5),
             ..Default::default()

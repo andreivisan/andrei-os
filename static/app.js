@@ -50,7 +50,7 @@ async function api(method, url, body) {
   const data = await r.json().catch(() => ({}));
   if (!r.ok) { throw new Error(data.error || `${r.status} ${r.statusText}`); }
   if (data.warning) { toast(data.warning, { kind: 'warn' }); }
-  if (method !== 'GET') { pages.clear(); }
+  if (method !== 'GET') { pages.clear(); peeked.id = null; }
   return data;
 }
 
@@ -60,6 +60,13 @@ const PREFETCH_TTL = 5000;
 let here = location.pathname + location.search;
 let turn = 0;
 let dragging = null; // set by board.js: a page must not change under a drag
+let pageTitle = document.title; // the window's title can also carry the timer
+let titlePrefix = '';
+function setTitle(title = pageTitle, prefix = titlePrefix) {
+  pageTitle = title;
+  titlePrefix = prefix;
+  document.title = prefix + title;
+}
 
 function fetchPage(url) {
   const hit = pages.get(url);
@@ -73,19 +80,67 @@ function fetchPage(url) {
   return page;
 }
 
-function swapIn(html) {
+/** Show the page in `html`. `same`: it is the page already shown, so only what
+ *  is different changes: pictures do not flicker, scrolled things stay put. */
+function swapIn(html, same = false) {
   const next = new DOMParser().parseFromString(html, 'text/html');
   if (!$('[data-swap=main]', next)) { return false; }
   const target = $('[name=target]');
   const chosen = target.value;
   for (const old of $$('[data-swap]')) {
     const fresh = $(`[data-swap=${old.dataset.swap}]`, next);
-    if (fresh) { old.replaceWith(document.adoptNode(fresh)); }
+    if (!fresh) { continue; }
+    if (same || old.dataset.swap !== 'main') { morphChildren(old, fresh); } else { old.replaceWith(document.adoptNode(fresh)); }
   }
+  if (same) { $$('.canvas :is(input, textarea, select)').forEach(asSent); }
   $('[name=target]').value = chosen; // the task dialog may be open
-  document.title = next.title;
-  document.dispatchEvent(new Event('swapped'));
+  setTitle(next.title);
+  document.dispatchEvent(new CustomEvent('swapped', { detail: next }));
   return true;
+}
+
+const keyOf = (n) => n.dataset && (n.dataset.taskId || n.dataset.column || n.dataset.sprint || n.dataset.focusKey);
+/** Turn the children of `from` into those of `to`. What has a key is found again wherever it went. */
+function morphChildren(from, to) {
+  const keyed = new Map();
+  for (const c of from.children) { const k = keyOf(c); if (k) { keyed.set(k, c); } }
+  let at = from.firstChild;
+  for (const want of [...to.childNodes]) {
+    const k = keyOf(want);
+    const have = k ? keyed.get(k) : at && !keyOf(at) ? at : null;
+    if (!have) { from.insertBefore(document.adoptNode(want), at); continue; }
+    keyed.delete(k);
+    if (have === at) { at = at.nextSibling; } else { from.insertBefore(have, at); }
+    morph(have, want);
+  }
+  while (at) { const next = at.nextSibling; putInstead(at); at = next; }
+}
+/** Replace or remove a node. If the cursor is in it, leaving can run a handler
+ *  that puts something else in its place first: that goes too. */
+function putInstead(old, fresh) {
+  const mark = new Comment();
+  old.before(mark);
+  const after = old.nextSibling;
+  if (old.contains(document.activeElement)) { document.activeElement.blur(); }
+  while (mark.nextSibling && mark.nextSibling !== after) { mark.nextSibling.remove(); }
+  if (fresh) { mark.replaceWith(document.adoptNode(fresh)); } else { mark.remove(); }
+}
+function morph(from, to) {
+  if (from.isEqualNode(to)) { return; }
+  if (from.nodeName !== to.nodeName) { putInstead(from, to); return; }
+  if (from.nodeType !== Node.ELEMENT_NODE) { from.data = to.data; return; }
+  for (const { name, value } of [...to.attributes]) { if (from.getAttribute(name) !== value) { from.setAttribute(name, value); } }
+  for (const { name } of [...from.attributes]) {
+    if (!to.hasAttribute(name) && !(name === 'open' && from.nodeName === 'DETAILS')) { from.removeAttribute(name); } // folds are the reader's
+  }
+  morphChildren(from, to);
+}
+/** A field remembers what was typed even when its HTML changes: back to what the server says. */
+function asSent(f) {
+  if (f.type === 'checkbox') { f.checked = f.defaultChecked; } else if (f.nodeName === 'SELECT') {
+    const i = [...f.options].findIndex((o) => o.defaultSelected);
+    f.selectedIndex = Math.max(i, 0);
+  } else if (f.value !== f.defaultValue) { f.value = f.defaultValue; }
 }
 
 /** Go to `url`. `scroll`: where to start on the new page; `push: false` for back/forward. */
@@ -98,7 +153,7 @@ async function visit(url, { push = true, scroll = 0, replace = false } = {}) {
   const hash = new URL(url, location.href).hash;
   if (push && !replace) { rememberScroll(); }
   const focus = keepFocus();
-  if (!swapIn(page.html)) { location.href = url; return; }
+  if (!swapIn(page.html, to.pathname + to.search === here)) { location.href = url; return; }
   here = to.pathname + to.search;
   if (replace) { history.replaceState({}, '', here); } else if (push) { history.pushState({}, '', here + hash); }
   document.body.classList.remove('side-open');
@@ -136,9 +191,7 @@ async function refresh({ background = false, clearField = false } = {}) {
   const focus = keepFocus();
   const top = $('.canvas').scrollTop;
   const scrolled = $$('.shelf, [data-keep-scroll]').map((s) => [s.scrollLeft, s.scrollTop]);
-  const folds = $$('.canvas details').map((d) => d.open);
-  if (!swapIn(page.html)) { return; }
-  $$('.canvas details').forEach((d, i) => { d.open = folds[i] ?? d.open; });
+  if (!swapIn(page.html, true)) { return; }
   $('.canvas').scrollTop = top;
   $$('.shelf, [data-keep-scroll]').forEach((s, i) => { [s.scrollLeft, s.scrollTop] = scrolled[i] || [0, 0]; });
   focus(!clearField);
@@ -153,7 +206,19 @@ function pageOf(a) {
   return a.pathname + a.search + a.hash;
 }
 
+// The sidebar and tabs act when the button goes down, as they do on a Mac: that
+// is most of a click's time.
+let pressed = null;
+document.addEventListener('pointerdown', (e) => {
+  pressed = null;
+  if (e.button || e.pointerType !== 'mouse' || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) { return; }
+  const url = pageOf(e.target.closest(':is(.side, .segmented) a[href]'));
+  if (url && url !== here) { pressed = url; visit(url); }
+});
 document.addEventListener('click', (e) => {
+  const was = pressed;
+  pressed = null;
+  if (was && pageOf(e.target.closest('a[href]')) === was) { e.preventDefault(); return; }
   if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) { return; }
   const a = e.target.closest('a[href]');
   const url = pageOf(a);
@@ -161,14 +226,26 @@ document.addEventListener('click', (e) => {
   e.preventDefault();
   visit(url);
 });
+// What the pointer rests on is fetched before it is clicked.
 let hoverTimer;
 document.addEventListener('pointerover', (e) => {
+  clearTimeout(hoverTimer);
   const a = e.target.closest('a[href]');
   const url = pageOf(a);
-  clearTimeout(hoverTimer);
-  if (!url || a.hash || 'noPrefetch' in a.dataset || url === here) { return; }
-  hoverTimer = setTimeout(() => fetchPage(url).catch(() => {}), 50);
+  if (url && !a.hash && !('noPrefetch' in a.dataset) && url !== here) {
+    hoverTimer = setTimeout(() => fetchPage(url).catch(() => {}), 20);
+    return;
+  }
+  const id = !a && e.target.closest('[data-card], [data-task-open]')?.closest('[data-task-id]')?.dataset.taskId;
+  if (id) { hoverTimer = setTimeout(() => peek(id).catch(() => {}), 20); }
 });
+/** A task as the editor needs it, fetched at most once in a few seconds. */
+let peeked = { id: null, at: 0, data: null };
+function peek(id) {
+  if (peeked.id === String(id) && Date.now() - peeked.at < PREFETCH_TTL) { return peeked.data; }
+  peeked = { id: String(id), at: Date.now(), data: api('GET', `/api/tasks/${id}`) };
+  return peeked.data;
+}
 history.scrollRestoration = 'manual';
 addEventListener('popstate', (e) => {
   if (location.pathname + location.search === here) { return; } // only the #anchor changed
@@ -185,7 +262,7 @@ on('click', '[data-dialog-close]', (e, b) => b.closest('dialog').close());
 document.addEventListener('pointerdown', (e) => { if (e.target.matches?.('dialog.palette')) { e.target.close(); } });
 
 on('change', '[data-filters]', (e, f) => applyFilters(f));
-on('input', '[data-filters] input', (e, i) => { clearTimeout(refreshTimer); refreshTimer = setTimeout(() => applyFilters(i.form), 180); });
+on('input', '[data-filters] input', (e, i) => { clearTimeout(refreshTimer); refreshTimer = setTimeout(() => applyFilters(i.form), 40); });
 on('submit', '[data-filters]', (e, f) => { e.preventDefault(); applyFilters(f); });
 function applyFilters(f) {
   if (!f.isConnected) { return; }
@@ -238,10 +315,12 @@ const palette = $('#palette');
 const paletteInput = $('input', palette);
 const paletteList = $('.palette__list');
 let palettePick = null; // set while choosing a note for something else
+let paletteTasks = null; // {run, none}: the same for a task
 let paletteSeq = 0;
 
-function openPalette({ pick = null, placeholder = 'Search notes, tasks, library…' } = {}) {
+function openPalette({ pick = null, tasks = null, placeholder = 'Search notes, tasks, library…' } = {}) {
   palettePick = pick;
+  paletteTasks = tasks;
   paletteInput.value = '';
   paletteInput.placeholder = placeholder;
   if (!palette.open) { palette.showModal(); }
@@ -275,13 +354,21 @@ function select(i) {
 async function search() {
   const q = paletteInput.value.trim();
   const mine = ++paletteSeq;
+  if (paletteTasks) {
+    const { run, none } = paletteTasks;
+    const r = await api('GET', `/api/search?tasks=true&q=${encodeURIComponent(q)}`).catch(() => ({}));
+    if (mine !== paletteSeq || !paletteTasks) { return; }
+    show([[q ? 'Tasks' : 'Today and next', (r.tasks || []).map((t) => hit('check', t.title, [t.context, t.due_label].filter(Boolean).join(' · '), () => run(t)))],
+      ['Or', [hit('close', none, '', () => run(null))]]]);
+    return;
+  }
   const places = palettePick ? [] : $$('.side .nav a').map((a) => {
     const title = ($('.nav__name', a) || a).textContent.trim();
     return [title, a.getAttribute('href'), $('use', a).getAttribute('href').slice(3)];
   }).filter(([t]) => t.toLowerCase().includes(q.toLowerCase())).map(([t, href, i]) => hit(i, t, '', () => visit(href)));
   const commands = palettePick ? [] : q
     ? [hit('interests', `Ask the assistant: ${q}`, '', () => ask(q)), hit('plus', `New task: ${q}`, '', () => openTask({ ...taskDefaults(), title: q }))]
-    : [hit('plus', 'New task', '', () => openTask(taskDefaults())), hit('edit', 'New note', '', () => openNote()), hit('sync', 'Sync now', '', sync)];
+    : [hit('plus', 'New task', '', () => openTask(taskDefaults())), hit('edit', 'New note', '', () => openNote()), hit('timer', 'Focus timer', '', () => openTimer()), hit('sync', 'Sync now', '', sync)];
   if (!q) { show([['Go to', places], ['Do', commands]]); return; }
   const url = `/api/search?q=${encodeURIComponent(q)}${palettePick ? '' : '&all=true'}`;
   const r = await api('GET', url).catch(() => ({}));
@@ -296,8 +383,7 @@ async function search() {
     ['Do', commands],
   ]);
 }
-let searchTimer;
-paletteInput.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(search, 70); });
+paletteInput.addEventListener('input', search); // an answer takes a few ms: nothing to wait for
 palette.addEventListener('keydown', (e) => {
   const hits = $$('.hit', paletteList);
   const i = hits.findIndex((h) => h.classList.contains('is-active'));
@@ -630,7 +716,7 @@ async function send(text) {
     const r = await fetch('/api/assistant/chat', {
       method: 'POST', signal: mine.signal,
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
-      body: JSON.stringify({ conversation, message: text, think, page: `${document.title.replace(/ — AndreiOS$/, '')} (${here})` }),
+      body: JSON.stringify({ conversation, message: text, think, page: `${pageTitle.replace(/ — AndreiOS$/, '')} (${here})` }),
     });
     if (!r.ok) { throw new Error((await r.json().catch(() => ({}))).error || `${r.status} ${r.statusText}`); }
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();

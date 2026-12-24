@@ -30,6 +30,8 @@ pub struct Config {
     pub llm_urls: Vec<String>,
     /// Context window asked of Ollama, in tokens.
     pub llm_context: u32,
+    /// Sound and banner when the focus timer rings (ANDREIOS_NOTIFY=0: neither).
+    pub notify: bool,
 }
 
 /// The background (launchd) copy normally has this one; a copy started by hand
@@ -91,6 +93,7 @@ impl Config {
             llm_context: env("ANDREIOS_LLM_CONTEXT")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(32_768),
+            notify: env("ANDREIOS_NOTIFY").as_deref() != Some("0"),
             data_dir,
         })
     }
@@ -115,6 +118,11 @@ impl Config {
         self.data_dir.join("posters")
     }
 
+    /// What was put on cards.
+    pub fn files_dir(&self) -> PathBuf {
+        self.data_dir.join("files")
+    }
+
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         for d in [
             self.data_dir.clone(),
@@ -122,6 +130,7 @@ impl Config {
             self.app_notes_dir(),
             self.media_dir(),
             self.posters_dir(),
+            self.files_dir(),
         ] {
             std::fs::create_dir_all(d)?;
         }

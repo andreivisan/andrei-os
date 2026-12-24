@@ -30,6 +30,9 @@ enum Cmd {
     Serve(ServeArgs),
     /// Sync once from Apple Notes, Reminders and Calendar, then exit.
     Sync,
+    /// The focus timer's window; the server starts it.
+    #[command(hide = true)]
+    Widget,
     /// Transcribe Notes audio recordings with Whisper (in-process, Metal).
     Transcribe {
         /// Also replace Apple's own transcripts (e.g. for Romanian recordings).
@@ -38,8 +41,15 @@ enum Cmd {
     },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    if let Some(Cmd::Widget) = cli.cmd {
+        return andrei_os::widget::run(); // before tokio: AppKit needs this very thread
+    }
+    tokio::runtime::Runtime::new()?.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -48,7 +58,6 @@ async fn main() -> anyhow::Result<()> {
         // Plain text when stdout is a file (launchd log), colours in a terminal.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
-    let cli = Cli::parse();
     let mut cfg = Config::from_env()?;
     cfg.ensure_dirs()?;
     let pool = db::open(&cfg.db_path()).await?;
@@ -61,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
             let chats = db::open_chat(&cfg.chat_db_path()).await?;
             andrei_os::web::serve(cfg, pool, chats, args.open).await?
         }
+        Cmd::Widget => unreachable!("handled in main"),
         Cmd::Sync => {
             let r = sync::run(&cfg, &pool, &mut Default::default()).await;
             for l in &r.lines {

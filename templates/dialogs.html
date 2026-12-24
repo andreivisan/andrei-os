@@ -6,6 +6,11 @@
         <textarea class="dialog__title" name="title" rows="1" required autocomplete="off" placeholder="What needs doing?" aria-label="Title"></textarea>
         <p class="meta" data-task-source hidden></p>
         <textarea name="notes" rows="3" placeholder="Notes" aria-label="Notes"></textarea>
+        <section class="stack stack--tight">
+          <h3 class="label">Files<span class="count" data-file-count></span></h3>
+          <div class="files" data-files></div>
+          <input type="file" multiple hidden data-file-input>
+        </section>
         <section class="stack stack--tight" data-existing>
           <h3 class="label">Checklist<span class="count" data-check-count></span></h3>
           <div class="checklist" data-checklist></div>
@@ -47,6 +52,13 @@
           <div class="labels" data-card-labels></div>
           <input data-label-add placeholder="New label" aria-label="New label" autocomplete="off">
         </div>
+        <div class="field" data-existing>
+          <span class="field__head">Focus<span data-card-focused></span></span>
+          <div class="focus-row">
+            <button type="button" class="btn" data-focus-card><svg class="i"><use href="#i-play"/></svg><span>Start</span></button>
+            <label title="How many sessions it should take"><span data-card-sessions>0</span> of <input name="pomodoros" inputmode="numeric" autocomplete="off" placeholder="–" aria-label="Planned sessions"></label>
+          </div>
+        </div>
         <label class="field" data-existing><span>Blocked by</span><input name="blocked" autocomplete="off" placeholder="Nothing"></label>
         <div class="card-form__more" data-existing>
           <button type="button" class="btn btn--small" data-task-copy>Copy</button>
@@ -61,6 +73,19 @@
         <button type="submit" class="btn btn--primary" data-task-submit>Done</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="viewer" class="viewer" aria-label="Picture">
+    <img alt="" data-viewer-img>
+    <header class="viewer__bar">
+      <span class="viewer__name" data-viewer-name></span>
+      <button type="button" class="pill" data-viewer-cover></button>
+      <a class="pill" target="_blank" rel="noopener" data-viewer-original>Open original</a>
+      <button type="button" class="pill" data-viewer-remove>Remove</button>
+      <button type="button" class="pill pill--icon" data-dialog-close aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button>
+    </header>
+    <button type="button" class="pill pill--icon viewer__prev" data-viewer-step="-1" aria-label="Previous picture"><svg class="i"><use href="#i-back"/></svg></button>
+    <button type="button" class="pill pill--icon viewer__next" data-viewer-step="1" aria-label="Next picture"><svg class="i"><use href="#i-forward"/></svg></button>
   </dialog>
 
   <dialog id="labels-dialog" class="dialog" aria-labelledby="labels-dialog-title">

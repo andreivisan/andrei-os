@@ -12,3 +12,4 @@ pub mod sync;
 pub mod text;
 pub mod time;
 pub mod web;
+pub mod widget;

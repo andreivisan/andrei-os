@@ -435,13 +435,13 @@ async fn build(st: &AppState, r: Report, q: &PageQ, day: NaiveDate) -> anyhow::R
 
 /// For the home page: what was spent this month, and how that compares.
 pub async fn summary(st: &AppState, day: NaiveDate) -> anyhow::Result<Option<(String, String)>> {
-    let Some(r) = report::load(&st.pool, None, None, day).await? else {
-        return Ok(None);
-    };
-    Ok(Some((
-        format!("{} {}", whole(r.spent), r.currency),
-        r.month.first_day().format("in %B").to_string(),
-    )))
+    let latest = report::latest(&st.pool, day).await?;
+    Ok(latest.map(|(spent, currency, month)| {
+        (
+            format!("{} {currency}", whole(spent)),
+            month.first_day().format("in %B").to_string(),
+        )
+    }))
 }
 
 const EXAMPLE: &str = "Date,Description,Category,Amount\n\

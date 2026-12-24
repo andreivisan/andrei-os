@@ -6,8 +6,11 @@ mod assistant;
 mod boards;
 mod error;
 mod expenses;
+mod files;
+mod focus;
 mod pages;
 pub mod queries;
+mod widget;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -22,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use sqlx::SqlitePool;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tower_http::services::ServeDir;
 use tower_http::set_header::{SetResponseHeader, SetResponseHeaderLayer};
 
@@ -42,6 +45,10 @@ pub struct AppState {
     /// Holding it also serialises syncs (background loop, "Sync now").
     sync: Arc<Mutex<SyncCache>>,
     links: Arc<std::sync::Mutex<Option<CachedLinks>>>,
+    /// Something about the focus timer is different now.
+    timer_changed: watch::Sender<()>,
+    /// How many pages have the focus. One at most, unless browsers disagree.
+    focused: watch::Sender<usize>,
 }
 
 impl AppState {
@@ -52,6 +59,8 @@ impl AppState {
             assistant: Arc::new(Assistant::new(chats)?),
             sync: Default::default(),
             links: Default::default(),
+            timer_changed: Default::default(),
+            focused: Default::default(),
         })
     }
 
@@ -60,6 +69,7 @@ impl AppState {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::from_env().unwrap();
         cfg.data_dir = dir.path().to_path_buf();
+        cfg.notify = false;
         cfg.ensure_dirs().unwrap();
         let chats = crate::db::open_chat(&cfg.chat_db_path()).await.unwrap();
         let pool = crate::db::open_memory().await.unwrap();
@@ -100,7 +110,8 @@ impl AppState {
 
 /// Everything comes from this server. In particular no remote images: a note
 /// or a model's answer could otherwise leak text through an image address.
-const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
+/// `blob:` is a picture on its way to a card, shown before it is uploaded.
+const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; \
                    object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 /// For spreadsheets, which arrive as base64 inside JSON.
@@ -147,6 +158,22 @@ pub fn router(state: AppState) -> Router {
                 .delete(api::delete_task),
         )
         .route("/api/tasks/{id}/copy", post(boards::copy))
+        // counts what it receives itself, so no limit on the body
+        .route(
+            "/api/tasks/{id}/files",
+            post(files::upload).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/files/{id}",
+            patch(files::update).delete(files::remove),
+        )
+        .route("/api/files/{id}/restore", post(files::restore))
+        .route("/files/{hash}/preview", get(files::preview))
+        .route("/files/{hash}/large", get(files::large))
+        .route("/files/{hash}/original/{name}", get(files::original))
+        .route("/api/focus", get(focus::get).post(focus::act))
+        .route("/api/focus/settings", put(focus::settings))
+        .route("/api/focus/live", get(focus::live))
         .route("/api/tasks/{id}/checklist", post(boards::add_check))
         .route("/api/tasks/{id}/comments", post(boards::add_comment))
         .route(
@@ -234,7 +261,8 @@ pub fn router(state: AppState) -> Router {
             header::REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),
         ))
-        .layer(SetResponseHeaderLayer::overriding(
+        // a file from a card brings a stricter one
+        .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(CSP),
         ))
@@ -261,8 +289,9 @@ fn is_local_host(host: &str) -> bool {
 /// This app holds personal data and listens on localhost, so it must not be
 /// usable by other websites open in the browser:
 /// - the Host header must be local (blocks DNS-rebinding);
-/// - state-changing requests must be same-origin JSON (blocks CSRF: a
-///   cross-site JSON POST needs a CORS preflight, which we never grant).
+/// - state-changing requests must be same-origin, and JSON or marked with a
+///   header of our own (blocks CSRF: from another site, both need a CORS
+///   preflight, which we never grant).
 async fn guard(req: Request, next: Next) -> Response {
     let host = req
         .headers()
@@ -284,18 +313,13 @@ async fn guard(req: Request, next: Next) -> Response {
                 return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
             }
         }
-        let has_body = req
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v != "0");
         let json = req
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("application/json"));
         let ajax = req.headers().get("x-requested-with").is_some();
-        if (has_body && !json) || (!has_body && !ajax) {
+        if !json && !ajax {
             return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "JSON requests only").into_response();
         }
     }
@@ -331,13 +355,14 @@ async fn listen(bind: Option<&str>) -> anyhow::Result<TcpListener> {
 }
 
 pub async fn serve(
-    cfg: Config,
+    mut cfg: Config,
     pool: SqlitePool,
     chats: SqlitePool,
     open_browser: bool,
 ) -> anyhow::Result<()> {
     // First of all, so a taken port is reported before any work starts.
     let listener = listen(cfg.bind.as_deref()).await?;
+    cfg.bind = Some(listener.local_addr()?.to_string());
     let state = AppState::new(cfg, pool, chats)?;
 
     // Background sync: once at startup, then every N minutes.
@@ -355,8 +380,16 @@ pub async fn serve(
                 } else {
                     tracing::warn!("sync errors: {}", r.errors.join("; "));
                 }
+                if let Err(e) = crate::service::files::sweep(&st.cfg, &st.pool).await {
+                    tracing::warn!("cleaning up files: {e:#}");
+                }
             }
         });
+    }
+
+    tokio::spawn(focus::watch(state.clone()));
+    if state.cfg.notify {
+        tokio::spawn(widget::run(state.clone()));
     }
 
     let url = format!("http://{}", listener.local_addr()?);
@@ -366,9 +399,12 @@ pub async fn serve(
             .arg(&url)
             .spawn();
     }
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(shutdown());
+    tokio::select! {
+        r = server => r?,
+        // open pages keep a connection each, which would never end by itself
+        () = async { shutdown().await; tokio::time::sleep(Duration::from_millis(500)).await } => {}
+    }
     Ok(())
 }
 

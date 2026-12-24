@@ -16,7 +16,7 @@ use super::queries::{self, NoteCard, ProjectView, TaskFilter, TaskView, project_
 use crate::service::boards::{
     self, CheckPatch, ColumnPatch, Label, LabelBody, NewColumn, Sprint, SprintBody,
 };
-use crate::service::{self, invalid};
+use crate::service::{self, files, focus, invalid};
 use crate::time::today;
 
 // ------------------------------------------------------------------ pages
@@ -27,12 +27,33 @@ pub struct ColumnView {
     pub status: String,
     pub limit: Option<i64>,
     pub cards: Vec<TaskView>,
+    /// Finished long ago, so not among `cards`.
+    pub older: usize,
     pub points: String,
 }
 
+/// A "done" column shows this many of its cards, the last ones finished.
+const DONE_SHOWN: usize = 40;
+
 impl ColumnView {
+    pub fn total(&self) -> usize {
+        self.cards.len() + self.older
+    }
     pub fn over(&self) -> bool {
-        self.limit.is_some_and(|l| self.cards.len() as i64 > l)
+        self.limit.is_some_and(|l| self.total() as i64 > l)
+    }
+    /// Keep the page small however many years of work are in here.
+    fn trim(&mut self) {
+        if self.status != "done" || self.cards.len() <= DONE_SHOWN + DONE_SHOWN / 4 {
+            return;
+        }
+        let mut days: Vec<Option<String>> =
+            self.cards.iter().map(|c| c.completed_at.clone()).collect();
+        days.sort_unstable_by(|a, b| b.cmp(a));
+        let oldest = days.swap_remove(DONE_SHOWN - 1);
+        let all = self.cards.len();
+        self.cards.retain(|c| c.completed_at >= oldest);
+        self.older = all - self.cards.len();
     }
 }
 
@@ -80,6 +101,9 @@ pub struct Progress {
     pub blocked: Vec<TaskView>,
     pub finished: i64,
     pub finished_before: i64,
+    /// Focused in the last seven days.
+    pub focused: String,
+    pub sessions: i64,
     pub cycle: Option<String>,
     pub weeks: Vec<Bar>,
     pub weeks_max: String,
@@ -116,6 +140,9 @@ pub struct ProjectTpl {
 pub struct ProjectQ {
     view: Option<String>,
     sprint: Option<String>,
+    /// Also the cards finished long ago.
+    #[serde(default)]
+    all: bool,
 }
 
 pub async fn project(
@@ -208,6 +235,7 @@ pub async fn project(
                     status: c.status.clone(),
                     limit: c.wip_limit,
                     cards: vec![],
+                    older: 0,
                     points: String::new(),
                 })
                 .collect();
@@ -222,6 +250,9 @@ pub async fn project(
             }
             for v in &mut views {
                 v.points = points_of(v.cards.iter());
+                if !q.all {
+                    v.trim();
+                }
             }
             t.columns = views;
         }
@@ -426,6 +457,15 @@ async fn progress(
         n => format!("{n} days"),
     });
 
+    let sql = format!(
+        "SELECT COALESCE(sum(seconds), 0), COALESCE(sum(finished), 0) FROM focus_log
+          WHERE task_id IN (SELECT id FROM tasks WHERE project_id IN ({ids})) AND ended_at >= ?"
+    );
+    let (focus_seconds, sessions): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(crate::time::iso_utc(chrono::Utc::now() - Duration::days(7)))
+        .fetch_one(&st.pool)
+        .await?;
+
     let size = |s: i64, only_done: bool| -> f64 {
         let mine = in_sprint.iter().filter(|(id, ..)| *id == s);
         let any_points = mine.clone().any(|(_, p, _)| p.is_some());
@@ -461,6 +501,8 @@ async fn progress(
             .collect(),
         finished: between(0, 7),
         finished_before: between(7, 14),
+        focused: focus::spent(focus_seconds),
+        sessions,
         cycle,
         weeks,
         weeks_max,
@@ -579,13 +621,16 @@ pub async fn card(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult 
         .iter()
         .map(|r| json!({ "id": r.get::<i64, _>("id"), "at": when(r.get("at")), "kind": r.get::<String, _>("kind"), "body": r.get::<String, _>("body") }))
         .collect();
-    let created: String = sqlx::query_scalar("SELECT created_at FROM tasks WHERE id = ?")
-        .bind(id)
-        .fetch_one(&st.pool)
-        .await?;
+    let (created, focused): (String, i64) = sqlx::query_as(
+        "SELECT created_at, (SELECT COALESCE(sum(seconds), 0) FROM focus_log WHERE task_id = tasks.id) FROM tasks WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&st.pool)
+    .await?;
     Ok(Json(json!({
         "task": task, "archived": archived, "column": column, "board": board.map(|b| b.1),
         "checklist": checklist, "log": log, "created": when(created),
+        "files": files::list(&st.pool, id).await?, "focused": (focused > 0).then(|| focus::spent(focused)),
     })))
 }
 

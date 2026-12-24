@@ -21,6 +21,8 @@ pub struct NewTask {
     pub column_id: Option<i64>,
     pub sprint_id: Option<i64>,
     pub points: Option<f64>,
+    /// How many focus sessions it should take.
+    pub pomodoros: Option<i64>,
     #[serde(default)]
     pub labels: Vec<i64>,
     #[serde(default)]
@@ -54,6 +56,8 @@ pub struct TaskPatch {
     pub sprint_id: Option<Option<i64>>,
     #[serde(with = "double_option", skip_serializing_if = "Option::is_none")]
     pub points: Option<Option<f64>>,
+    #[serde(with = "double_option", skip_serializing_if = "Option::is_none")]
+    pub pomodoros: Option<Option<i64>>,
     /// What it waits for. An empty text still means blocked.
     #[serde(with = "double_option", skip_serializing_if = "Option::is_none")]
     pub blocked: Option<Option<String>>,
@@ -116,6 +120,15 @@ fn check_points(p: Option<f64>) -> anyhow::Result<()> {
     match p {
         Some(p) if !(0.0..=1000.0).contains(&p) => {
             Err(invalid("points must be between 0 and 1000"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_pomodoros(n: Option<i64>) -> anyhow::Result<()> {
+    match n {
+        Some(n) if !(1..=99).contains(&n) => {
+            Err(invalid("planned pomodoros must be between 1 and 99"))
         }
         _ => Ok(()),
     }
@@ -235,6 +248,7 @@ pub async fn create(pool: &SqlitePool, t: NewTask) -> anyhow::Result<i64> {
         return Err(invalid("invalid status"));
     }
     check_points(t.points)?;
+    check_pomodoros(t.pomodoros)?;
     let area = blank_is_none(t.area);
     let due_date = blank_is_none(t.due_date);
     let due_time = blank_is_none(t.due_time);
@@ -252,8 +266,8 @@ pub async fn create(pool: &SqlitePool, t: NewTask) -> anyhow::Result<i64> {
     let pos = next_position(&mut tx).await?;
     let id = sqlx::query_scalar(
         "INSERT INTO tasks (title, notes, status, position, project_id, area, due_date, due_time, source,
-                            completed_at, started_at, column_id, sprint_id, points)
-         VALUES (?,?,?,?,?,?,?,?, 'app', ?,?,?,?,?) RETURNING id",
+                            completed_at, started_at, column_id, sprint_id, points, pomodoros)
+         VALUES (?,?,?,?,?,?,?,?, 'app', ?,?,?,?,?,?) RETURNING id",
     )
     .bind(title)
     .bind(t.notes.trim())
@@ -269,6 +283,7 @@ pub async fn create(pool: &SqlitePool, t: NewTask) -> anyhow::Result<i64> {
     .bind(t.column_id)
     .bind(t.sprint_id)
     .bind(t.points)
+    .bind(t.pomodoros)
     .fetch_one(&mut *tx)
     .await?;
     if !t.labels.is_empty() {
@@ -304,6 +319,7 @@ pub async fn update(pool: &SqlitePool, id: i64, p: TaskPatch) -> anyhow::Result<
     let due_date = p.due_date.map(blank_is_none);
     let due_time = p.due_time.map(blank_is_none);
     check_points(p.points.flatten())?;
+    check_pomodoros(p.pomodoros.flatten())?;
     check_area(area.as_ref().and_then(|a| a.as_deref()))?;
     check_date(due_date.as_ref().and_then(|d| d.as_deref()))?;
     check_time(due_time.as_ref().and_then(|t| t.as_deref()))?;
@@ -376,6 +392,9 @@ pub async fn update(pool: &SqlitePool, id: i64, p: TaskPatch) -> anyhow::Result<
     }
     if let Some(n) = p.points {
         qb.push(", points = ").push_bind(n);
+    }
+    if let Some(n) = p.pomodoros {
+        qb.push(", pomodoros = ").push_bind(n);
     }
     if let Some(b) = p.blocked {
         qb.push(", blocked = ")
@@ -500,7 +519,7 @@ async fn set_deleted(pool: &SqlitePool, id: i64, deleted: bool) -> anyhow::Resul
 pub async fn snapshot(pool: &SqlitePool, id: i64) -> anyhow::Result<TaskPatch> {
     let r = sqlx::query(
         "SELECT title, notes, status, position, project_id, area, due_date, due_time,
-                column_id, sprint_id, points, blocked, archived_at IS NOT NULL AS archived
+                column_id, sprint_id, points, pomodoros, blocked, archived_at IS NOT NULL AS archived
            FROM tasks WHERE id = ? AND deleted_at IS NULL",
     )
     .bind(id)
@@ -542,6 +561,7 @@ pub async fn snapshot(pool: &SqlitePool, id: i64) -> anyhow::Result<TaskPatch> {
         column_id: Some(column),
         sprint_id: Some(sprint),
         points: Some(r.get("points")),
+        pomodoros: Some(r.get("pomodoros")),
         blocked: Some(r.get("blocked")),
         labels: Some(labels),
         archived: Some(r.get("archived")),
@@ -571,6 +591,7 @@ pub async fn copy(pool: &SqlitePool, id: i64) -> anyhow::Result<i64> {
             column_id: None,
             sprint_id: t.sprint_id.flatten(),
             points: t.points.flatten(),
+            pomodoros: t.pomodoros.flatten(),
             labels: t.labels.unwrap_or_default(),
             checklist,
         },
@@ -593,6 +614,15 @@ pub async fn copy(pool: &SqlitePool, id: i64) -> anyhow::Result<i64> {
         ..Default::default()
     };
     update(pool, new, place).await?;
+    sqlx::query(
+        "INSERT INTO task_files (task_id, hash, name, mime, size, width, height, cover)
+         SELECT ?, hash, name, mime, size, width, height, cover FROM task_files
+          WHERE task_id = ? AND removed_at IS NULL ORDER BY id",
+    )
+    .bind(new)
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(new)
 }
 

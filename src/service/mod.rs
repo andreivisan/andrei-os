@@ -4,6 +4,8 @@
 
 pub mod boards;
 pub mod expenses;
+pub mod files;
+pub mod focus;
 pub mod library;
 pub mod notes;
 pub mod tasks;

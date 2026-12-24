@@ -3,6 +3,7 @@
 
 pub mod calendar;
 pub mod notes;
+pub mod notify;
 pub mod reminders;
 pub mod writeback;
 

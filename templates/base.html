@@ -9,6 +9,8 @@
   <link rel="stylesheet" href="/static/styles.css?v={{ layout.assets }}">
   <script src="/static/app.js?v={{ layout.assets }}" defer></script>
   <script src="/static/board.js?v={{ layout.assets }}" defer></script>
+  <script src="/static/files.js?v={{ layout.assets }}" defer></script>
+  <script src="/static/focus.js?v={{ layout.assets }}" defer></script>
   <script src="/static/expenses.js?v={{ layout.assets }}" defer></script>
 </head>
 <body>
@@ -56,7 +58,38 @@
     </main>
   </div>
 
-  <button type="button" class="pill assistant-pill" data-assistant title="Assistant (⌘J)"><span class="ring" aria-hidden="true"></span>Assistant</button>
+  <div class="dock">
+    <button type="button" class="pill timer-pill" popovertarget="timer" data-timer="{{ layout.timer }}" title="Focus timer (F)" aria-label="Focus timer">
+      <span class="dial" aria-hidden="true"><svg class="i"><use href="#i-timer"/></svg></span><span class="timer-pill__left" data-timer-left></span><span class="timer-pill__task" data-timer-task></span>
+    </button>
+    <button type="button" class="pill assistant-pill" data-assistant title="Assistant (⌘J)"><span class="ring" aria-hidden="true"></span>Assistant</button>
+  </div>
+
+  <section class="timer" id="timer" popover aria-label="Focus timer">
+    <button type="button" class="ghost timer__stop" data-timer-stop aria-label="Stop the timer" title="Stop"><svg class="i"><use href="#i-stop"/></svg></button>
+    <span class="timer__phase" data-timer-phase></span>
+    <b class="timer__left" data-timer-left role="timer"></b>
+    <span class="timer__dots" data-timer-dots></span>
+    <button type="button" class="timer__main" data-timer-main><svg class="i"><use href="#i-play"/></svg></button>
+    <div class="timer__for">
+      <button type="button" class="timer__task" data-timer-choose title="Choose a task"></button>
+      <button type="button" class="ghost" data-timer-open aria-label="Open the task" title="Open the task"><svg class="i"><use href="#i-forward"/></svg></button>
+    </div>
+    <div class="timer__week" data-timer-week></div>
+    <details class="fold timer__settings">
+      <summary class="link-btn">Settings</summary>
+      <form data-timer-settings>
+        <div class="field-row">
+          <label class="field"><span>Focus</span><input type="number" name="focus" min="1" max="180" required></label>
+          <label class="field"><span>Break</span><input type="number" name="short" min="1" max="60" required></label>
+          <label class="field"><span>Long break</span><input type="number" name="long" min="1" max="120" required></label>
+        </div>
+        <label class="timer__every">Long break after <input type="number" name="every" min="2" max="12" required> sessions</label>
+        <label class="option"><input type="checkbox" name="sound"> Sound when time is up</label>
+        <label class="option"><input type="checkbox" name="widget"> Float above other apps when I leave</label>
+      </form>
+    </details>
+  </section>
 
   <aside class="assistant" id="assistant" aria-label="Assistant" inert>
     <div class="grip" data-grip role="separator" aria-orientation="vertical" aria-label="Width of the assistant" aria-valuemin="320" tabindex="0" title="Drag to resize, double-click to reset"></div>

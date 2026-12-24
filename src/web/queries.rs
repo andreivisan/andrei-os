@@ -39,9 +39,31 @@ pub struct TaskView {
     pub checks_done: i64,
     pub checks: i64,
     pub comments: i64,
+    pub files: i64,
+    pub cover: Option<Cover>,
+    /// Focus sessions: finished, and how many it should take.
+    pub focused: i64,
+    pub pomodoros: Option<i64>,
+    pub completed_at: Option<String>,
+}
+
+/// The picture on a card, with its size so the board does not jump.
+#[derive(Debug, Clone, Serialize)]
+pub struct Cover {
+    pub hash: String,
+    pub width: i64,
+    pub height: i64,
 }
 
 impl TaskView {
+    /// "2/4", "2", or nothing.
+    pub fn focus_label(&self) -> String {
+        match (self.focused, self.pomodoros) {
+            (n, Some(of)) => format!("{n}/{of}"),
+            (0, None) => String::new(),
+            (n, None) => n.to_string(),
+        }
+    }
     /// "3", "0.5"
     pub fn points_label(&self) -> String {
         self.points.map(|p| p.to_string()).unwrap_or_default()
@@ -59,6 +81,8 @@ pub struct TaskFilter {
     pub q: Option<String>,
     /// Dashboard: due today/overdue, today's weekday list, or in progress.
     pub today: Option<NaiveDate>,
+    /// Due after this day.
+    pub after: Option<NaiveDate>,
     pub include_done: bool,
     pub limit: Option<i64>,
     /// Kanban order (manual position) instead of due-date order.
@@ -97,12 +121,16 @@ pub async fn tasks(
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         "SELECT t.id, t.title, t.notes, t.status, t.position, t.project_id, p.name AS project_name,
                 p.slug AS project_slug, t.area, t.due_date, t.due_time, t.source, t.source_list,
-                t.writeback, t.column_id, t.sprint_id, t.points, t.blocked,
+                t.writeback, t.column_id, t.sprint_id, t.points, t.blocked, t.pomodoros, t.completed_at,
                 (SELECT group_concat(l.id || char(31) || l.color || char(31) || l.name, char(30))
                    FROM task_labels tl JOIN labels l ON l.id = tl.label_id WHERE tl.task_id = t.id) AS labels,
                 (SELECT count(*) FROM checklist_items c WHERE c.task_id = t.id) AS checks,
                 (SELECT count(*) FROM checklist_items c WHERE c.task_id = t.id AND c.done) AS checks_done,
-                (SELECT count(*) FROM task_log g WHERE g.task_id = t.id AND g.kind = 'comment') AS comments
+                (SELECT count(*) FROM task_log g WHERE g.task_id = t.id AND g.kind = 'comment') AS comments,
+                (SELECT count(*) FROM task_files f WHERE f.task_id = t.id AND f.removed_at IS NULL) AS files,
+                (SELECT f.hash || ' ' || f.width || ' ' || f.height FROM task_files f
+                  WHERE f.task_id = t.id AND f.cover AND f.removed_at IS NULL LIMIT 1) AS cover,
+                (SELECT count(*) FROM focus_log l WHERE l.task_id = t.id AND l.finished) AS focused
            FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
           WHERE t.deleted_at IS NULL",
     );
@@ -155,6 +183,9 @@ pub async fn tasks(
         qb.push(" OR (t.due_date IS NULL AND (' ' || lower(replace(replace(t.source_list, '&', ' '), ',', ' ')) || ' ') LIKE ");
         qb.push_bind(format!("% {} %", weekday_name(day)));
         qb.push("))");
+    }
+    if let Some(day) = f.after {
+        qb.push(" AND t.due_date > ").push_bind(day.to_string());
     }
     if f.by_position {
         qb.push(" ORDER BY t.position, t.id");
@@ -217,9 +248,26 @@ pub async fn tasks(
                 checks_done: r.get("checks_done"),
                 checks: r.get("checks"),
                 comments: r.get("comments"),
+                files: r.get("files"),
+                cover: r
+                    .get::<Option<String>, _>("cover")
+                    .as_deref()
+                    .and_then(unpack_cover),
+                focused: r.get("focused"),
+                pomodoros: r.get("pomodoros"),
+                completed_at: r.get("completed_at"),
             }
         })
         .collect())
+}
+
+fn unpack_cover(s: &str) -> Option<Cover> {
+    let mut parts = s.split(' ');
+    Some(Cover {
+        hash: parts.next()?.to_string(),
+        width: parts.next()?.parse().ok()?,
+        height: parts.next()?.parse().ok()?,
+    })
 }
 
 /// Labels travel in the task's row, so a board stays one query.
