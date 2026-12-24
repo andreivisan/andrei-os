@@ -2,13 +2,16 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 
 /// Open (creating if needed) the app database and run migrations.
 pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
     let pool = connect(path).await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
+    let mut migrator = sqlx::migrate!("./migrations");
+    // Migrations only ever add things, so an older AndreiOS (the background copy
+    // before it is updated) can go on using a newer database.
+    migrator.set_ignore_missing(true).run(&pool).await?;
     Ok(pool)
 }
 
@@ -34,6 +37,13 @@ async fn connect(path: &Path) -> anyhow::Result<SqlitePool> {
         .connect_with(opts)
         .await?;
     Ok(pool)
+}
+
+/// Start a transaction that writes. It takes the write lock at once: one that
+/// reads first and wants to write later fails with "database is locked" when
+/// another write came in between, without waiting for its turn.
+pub async fn write(pool: &SqlitePool) -> sqlx::Result<Transaction<'static, Sqlite>> {
+    pool.begin_with("BEGIN IMMEDIATE").await
 }
 
 /// In-memory DB for tests. A single connection, because each new connection

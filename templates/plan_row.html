@@ -1,0 +1,7 @@
+<div class="row task plan-row {% if t.status == "done" %}is-done{% endif %}" draggable="true" tabindex="0" data-card data-focus-key="card-{{ t.id }}" data-task-id="{{ t.id }}" data-title="{{ t.title }}">
+  <input type="checkbox" aria-label="Done: {{ t.title }}" data-task-toggle {% if t.status == "done" %}checked{% endif %}>
+  <button type="button" class="row__text" data-task-open tabindex="-1">{{ t.title }}{% if t.status == "doing" %}<span class="tag">Doing</span>{% endif %}{% if t.blocked.is_some() %}<span class="tag tag--warn">Blocked</span>{% endif %}</button>
+  {% if !t.labels.is_empty() %}<span class="labels">{% for l in t.labels %}<span class="lab c-{{ l.color }}">{{ l.name }}</span>{% endfor %}</span>{% endif %}
+  {% if !t.due_label.is_empty() %}<span class="meta {% if t.overdue %}is-overdue{% endif %}">{{ t.due_label }}</span>{% endif %}
+  <input class="pts" inputmode="decimal" value="{{ t.points_label() }}" placeholder="–" aria-label="Points for {{ t.title }}" title="Points" data-points autocomplete="off">
+</div>

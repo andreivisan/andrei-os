@@ -12,7 +12,7 @@ use sqlx::Row;
 use super::AppState;
 use super::error::{PageError, not_found};
 use super::queries::{
-    self, EventView, NoteCard, ProjectView, TaskFilter, TaskView, project_family, setting, tasks,
+    self, EventView, NoteCard, ProjectView, TaskFilter, TaskView, setting, tasks,
 };
 use crate::model::{AREAS, STATUSES, area_label};
 use crate::render::{MediaInfo, RenderCtx, TocEntry, render};
@@ -20,9 +20,9 @@ use crate::sync::notes::read_markdown;
 use crate::text::{hash_hex, match_key, slugify};
 use crate::time::today;
 
-type PageResult = Result<Response, PageError>;
+pub type PageResult = Result<Response, PageError>;
 
-fn html<T: Template>(t: T) -> PageResult {
+pub fn html<T: Template>(t: T) -> PageResult {
     Ok(Html(t.render()?).into_response())
 }
 
@@ -41,7 +41,7 @@ pub struct Layout {
     pub assets: &'static str,
 }
 
-async fn layout(
+pub async fn layout(
     st: &AppState,
     active: &'static str,
     title: impl Into<String>,
@@ -88,8 +88,16 @@ async fn layout(
 // ------------------------------------------------------------------ static
 
 const STYLES: &str = include_str!("../../static/styles.css");
-const SCRIPT: &str = include_str!("../../static/app.js");
-static ASSETS: LazyLock<String> = LazyLock::new(|| hash_hex(&[STYLES, SCRIPT]));
+/// Plain scripts that share one scope, in the order the page loads them.
+const SCRIPTS: &[(&str, &str)] = &[
+    ("app.js", include_str!("../../static/app.js")),
+    ("board.js", include_str!("../../static/board.js")),
+    ("expenses.js", include_str!("../../static/expenses.js")),
+];
+static ASSETS: LazyLock<String> = LazyLock::new(|| {
+    let all: Vec<&str> = SCRIPTS.iter().map(|(_, s)| *s).chain([STYLES]).collect();
+    hash_hex(&all)
+});
 
 /// For addresses that change when their content does.
 pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
@@ -115,8 +123,11 @@ fn asset(content_type: &'static str, body: &'static str, version: Option<String>
 pub async fn styles(Query(q): Query<Version>) -> Response {
     asset("text/css; charset=utf-8", STYLES, q.v)
 }
-pub async fn script(Query(q): Query<Version>) -> Response {
-    asset("text/javascript; charset=utf-8", SCRIPT, q.v)
+pub async fn script(Path(name): Path<String>, Query(q): Query<Version>) -> Response {
+    match SCRIPTS.iter().find(|(n, _)| *n == name) {
+        Some((_, body)) => asset("text/javascript; charset=utf-8", body, q.v),
+        None => not_found("File").into_response(),
+    }
 }
 pub async fn favicon() -> impl IntoResponse {
     (
@@ -159,6 +170,8 @@ pub struct DashboardTpl {
     focus_auto: bool,
     inbox_count: i64,
     article_count: i64,
+    /// Spent this month, and how that compares.
+    spending: Option<(String, String)>,
 }
 
 pub async fn dashboard(State(st): State<AppState>) -> PageResult {
@@ -202,7 +215,7 @@ pub async fn dashboard(State(st): State<AppState>) -> PageResult {
     };
     let (focus, focus_options, focus_auto) = learning_focus(&st).await?;
     let inbox_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tasks WHERE deleted_at IS NULL AND status <> 'done' AND project_id IS NULL AND area IS NULL",
+        "SELECT count(*) FROM tasks WHERE deleted_at IS NULL AND archived_at IS NULL AND status <> 'done' AND project_id IS NULL AND area IS NULL",
     )
     .fetch_one(&st.pool)
     .await?;
@@ -222,6 +235,7 @@ pub async fn dashboard(State(st): State<AppState>) -> PageResult {
         focus_auto,
         inbox_count,
         article_count,
+        spending: super::expenses::summary(&st, day).await?,
     })
 }
 
@@ -303,25 +317,6 @@ async fn learning_focus(
 
 // ------------------------------------------------------------------ projects
 
-pub struct Column {
-    pub key: &'static str,
-    pub label: &'static str,
-    pub tasks: Vec<TaskView>,
-}
-
-#[derive(Template)]
-#[template(path = "project.html")]
-pub struct ProjectTpl {
-    layout: Layout,
-    this_project: Option<i64>,
-    project: ProjectView,
-    parent: Option<ProjectView>,
-    children: Vec<ProjectView>,
-    own_notes: Vec<NoteCard>,
-    related: Vec<NoteCard>,
-    columns: Vec<Column>,
-}
-
 pub async fn projects_index(State(st): State<AppState>) -> PageResult {
     let all = queries::projects(&st.pool).await?;
     match all.first() {
@@ -339,62 +334,6 @@ pub async fn projects_index(State(st): State<AppState>) -> PageResult {
             })
         }
     }
-}
-
-pub async fn project(State(st): State<AppState>, Path(slug): Path<String>) -> PageResult {
-    let lay = layout(&st, "projects", "").await?;
-    let project = lay
-        .projects
-        .iter()
-        .find(|p| p.slug == slug)
-        .cloned()
-        .ok_or_else(|| not_found("Project"))?;
-    let family = project_family(&lay.projects, project.id);
-    let parent = project
-        .parent_id
-        .and_then(|pid| lay.projects.iter().find(|p| p.id == pid).cloned());
-    let children: Vec<ProjectView> = lay
-        .projects
-        .iter()
-        .filter(|p| p.parent_id == Some(project.id))
-        .cloned()
-        .collect();
-    let day = today(st.cfg.tz);
-    let all = tasks(
-        &st.pool,
-        &TaskFilter {
-            project_ids: Some(family.clone()),
-            include_done: true,
-            by_position: true,
-            ..Default::default()
-        },
-        day,
-    )
-    .await?;
-    let columns = STATUSES
-        .iter()
-        .map(|(k, label)| Column {
-            key: k,
-            label,
-            tasks: all.iter().filter(|t| t.status == *k).cloned().collect(),
-        })
-        .collect();
-    let own_notes = queries::project_notes(&st.pool, &family).await?;
-    let related = queries::related_notes(&st.pool, &family, &project.name).await?;
-    html(ProjectTpl {
-        layout: Layout {
-            title: project.name.clone(),
-            project: project.id,
-            ..lay
-        },
-        this_project: Some(project.id),
-        project,
-        parent,
-        children,
-        own_notes,
-        related,
-        columns,
-    })
 }
 
 // ------------------------------------------------------------------ tasks table

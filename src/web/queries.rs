@@ -7,6 +7,7 @@ use serde::Serialize;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::model::area_label;
+use crate::service::boards::Label;
 use crate::time::weekday_name;
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,6 +31,21 @@ pub struct TaskView {
     pub context: String,
     pub context_href: String,
     pub pending_writeback: bool,
+    pub column_id: Option<i64>,
+    pub sprint_id: Option<i64>,
+    pub points: Option<f64>,
+    pub blocked: Option<String>,
+    pub labels: Vec<Label>,
+    pub checks_done: i64,
+    pub checks: i64,
+    pub comments: i64,
+}
+
+impl TaskView {
+    /// "3", "0.5"
+    pub fn points_label(&self) -> String {
+        self.points.map(|p| p.to_string()).unwrap_or_default()
+    }
 }
 
 #[derive(Default)]
@@ -47,6 +63,8 @@ pub struct TaskFilter {
     pub limit: Option<i64>,
     /// Kanban order (manual position) instead of due-date order.
     pub by_position: bool,
+    /// Only what was archived. Otherwise archived tasks are left out.
+    pub archived: bool,
 }
 
 pub fn due_label(today: NaiveDate, date: Option<&str>, time: Option<&str>) -> (String, bool) {
@@ -79,10 +97,20 @@ pub async fn tasks(
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         "SELECT t.id, t.title, t.notes, t.status, t.position, t.project_id, p.name AS project_name,
                 p.slug AS project_slug, t.area, t.due_date, t.due_time, t.source, t.source_list,
-                t.writeback
+                t.writeback, t.column_id, t.sprint_id, t.points, t.blocked,
+                (SELECT group_concat(l.id || char(31) || l.color || char(31) || l.name, char(30))
+                   FROM task_labels tl JOIN labels l ON l.id = tl.label_id WHERE tl.task_id = t.id) AS labels,
+                (SELECT count(*) FROM checklist_items c WHERE c.task_id = t.id) AS checks,
+                (SELECT count(*) FROM checklist_items c WHERE c.task_id = t.id AND c.done) AS checks_done,
+                (SELECT count(*) FROM task_log g WHERE g.task_id = t.id AND g.kind = 'comment') AS comments
            FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
           WHERE t.deleted_at IS NULL",
     );
+    qb.push(if f.archived {
+        " AND t.archived_at IS NOT NULL"
+    } else {
+        " AND t.archived_at IS NULL"
+    });
     if let Some(id) = f.id {
         qb.push(" AND t.id = ").push_bind(id);
     }
@@ -181,9 +209,32 @@ pub async fn tasks(
                 context,
                 context_href,
                 pending_writeback: r.get::<Option<String>, _>("writeback").is_some(),
+                column_id: r.get("column_id"),
+                sprint_id: r.get("sprint_id"),
+                points: r.get("points"),
+                blocked: r.get("blocked"),
+                labels: unpack_labels(r.get("labels")),
+                checks_done: r.get("checks_done"),
+                checks: r.get("checks"),
+                comments: r.get("comments"),
             }
         })
         .collect())
+}
+
+/// Labels travel in the task's row, so a board stays one query.
+fn unpack_labels(s: Option<String>) -> Vec<Label> {
+    s.unwrap_or_default()
+        .split('\u{1e}')
+        .filter_map(|l| {
+            let mut parts = l.splitn(3, '\u{1f}');
+            Some(Label {
+                id: parts.next()?.parse().ok()?,
+                color: parts.next()?.parse().ok()?,
+                name: parts.next()?.to_string(),
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -200,7 +251,7 @@ pub struct ProjectView {
 pub async fn projects(pool: &SqlitePool) -> anyhow::Result<Vec<ProjectView>> {
     let rows = sqlx::query(
         "SELECT p.id, p.slug, p.name, p.parent_id, p.description, p.folder_path,
-                (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.deleted_at IS NULL AND t.status <> 'done') AS open
+                (SELECT count(*) FROM tasks t WHERE t.project_id = p.id AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.status <> 'done') AS open
            FROM projects p WHERE p.archived = 0 ORDER BY p.folder_path COLLATE NOCASE",
     )
     .fetch_all(pool)

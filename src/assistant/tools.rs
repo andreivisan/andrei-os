@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::provider::ToolCall;
+use crate::expenses::{Month, report};
 use crate::model::{AREAS, area_label};
-use crate::service::{self, library::ItemPatch, notes, tasks::NewTask, tasks::TaskPatch};
+use crate::service::{self, boards, library::ItemPatch, notes, tasks::NewTask, tasks::TaskPatch};
 use crate::sync::notes::read_markdown;
 use crate::text::match_key;
 use crate::time::{today, weekday_name};
@@ -62,6 +63,11 @@ pub static SPECS: LazyLock<Value> = LazyLock::new(|| {
                 "title": s("short and actionable"),
                 "belongs_to": s("project or area name, not a path; leave out for the inbox"),
                 "due_date": s(day), "due_time": s("HH:MM, 24 h"), "notes": s("details"),
+                "column": s("project cards only: name of the board column"),
+                "sprint": s("project cards only: sprint name, or current"),
+                "labels": s("project cards only: label names, separated by commas"),
+                "points": { "type": "number", "description": "estimated effort" },
+                "checklist": s("steps, one per line"),
             }),
             json!(["title"])
         ),
@@ -74,6 +80,11 @@ pub static SPECS: LazyLock<Value> = LazyLock::new(|| {
                 "status": choice("done completes it", json!(["todo", "doing", "done"])),
                 "belongs_to": s("project or area name, or inbox"),
                 "due_date": s(day), "due_time": s("HH:MM, 24 h"), "notes": s("details"),
+                "column": s("project cards only: board column to move it to"),
+                "sprint": s("project cards only: sprint name, current, or backlog"),
+                "labels": s("project cards only: every label it should have, separated by commas"),
+                "points": { "type": "number", "description": "estimated effort" },
+                "blocked_by": s("what it is waiting for; empty when it can go on"),
             }),
             json!(["id"])
         ),
@@ -82,6 +93,29 @@ pub static SPECS: LazyLock<Value> = LazyLock::new(|| {
             "Delete a task that is no longer wanted. To finish one, use update_task.",
             json!({ "id": { "type": "integer" } }),
             json!(["id"])
+        ),
+        tool(
+            "read_board",
+            "A project's Kanban board: its columns with their cards, sprints, labels and what is blocked.",
+            json!({ "project": s("project name") }),
+            json!(["project"])
+        ),
+        tool(
+            "read_expenses",
+            "Spending of one month: total, income, every category with its usual level and budget, where money could be saved, and regular payments.",
+            json!({ "month": s("YYYY-MM; leave out for the newest") }),
+            json!([])
+        ),
+        tool(
+            "search_payments",
+            "Find single payments and their exact sum, in total and per month. For questions about a shop, a category or a period.",
+            json!({
+                "query": s("shop or text in the description"),
+                "category": s("only this category"),
+                "from": s("first day, YYYY-MM-DD; leave out for a year ago"),
+                "to": s("last day, YYYY-MM-DD"),
+            }),
+            json!([])
         ),
         tool(
             "list_events",
@@ -137,7 +171,7 @@ pub enum Undo {
     },
     PatchTask {
         id: i64,
-        patch: TaskPatch,
+        patch: Box<TaskPatch>,
     },
     DeleteNote {
         slug: String,
@@ -161,7 +195,7 @@ pub async fn undo(st: &AppState, u: Undo) -> anyhow::Result<Option<String>> {
         Undo::DeleteTask { id } => service::tasks::delete(&st.pool, id).await?,
         Undo::RestoreTask { id } => service::tasks::restore(&st.pool, id).await?,
         Undo::PatchTask { id, patch } => {
-            return service::tasks::update(&st.pool, id, patch).await;
+            return service::tasks::update(&st.pool, id, *patch).await;
         }
         Undo::DeleteNote { slug } => notes::delete(&st.cfg, &st.pool, &slug).await?,
         Undo::RewriteNote {
@@ -238,6 +272,26 @@ impl Args<'_> {
     fn need(&self, k: &str) -> anyhow::Result<String> {
         self.filled(k)
             .ok_or_else(|| service::invalid(format!("{k} is required")))
+    }
+    /// "a, b", one per line, or a real list. None when absent.
+    fn list(&self, k: &str) -> Option<Vec<String>> {
+        let parts: Vec<String> = match &self.0[k] {
+            Value::String(s) if s.contains('\n') => s.lines().map(str::to_string).collect(),
+            Value::String(s) => s.split(',').map(str::to_string).collect(),
+            Value::Array(v) => v
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => return None,
+        };
+        let clean = |s: &String| {
+            s.trim()
+                .trim_start_matches(['-', '*', '•'])
+                .trim()
+                .to_string()
+        };
+        Some(parts.iter().map(clean).filter(|s| !s.is_empty()).collect())
     }
     fn number(&self, k: &str) -> Option<f64> {
         self.filled(k)?.replace(',', ".").parse().ok()
@@ -348,7 +402,101 @@ fn task_json(t: &TaskView) -> Value {
     if !t.notes.is_empty() {
         v["notes"] = json!(t.notes);
     }
+    if !t.labels.is_empty() {
+        v["labels"] = t.labels.iter().map(|l| l.name.as_str()).collect();
+    }
+    if let Some(p) = t.points {
+        v["points"] = json!(p);
+    }
+    if let Some(b) = &t.blocked {
+        v["blocked_by"] = json!(b);
+    }
+    if t.checks > 0 {
+        v["checklist"] = json!(format!("{} of {} done", t.checks_done, t.checks));
+    }
     v
+}
+
+/// What a card has on its project's board, looked up by name.
+#[derive(Default)]
+struct OnBoard {
+    column: Option<(i64, String)>,
+    sprint: Option<Option<i64>>,
+    labels: Option<Vec<i64>>,
+}
+
+async fn on_board(st: &AppState, project: Option<i64>, a: &Args<'_>) -> anyhow::Result<OnBoard> {
+    let (column, sprint, labels) = (a.filled("column"), a.text("sprint"), a.list("labels"));
+    let mut out = OnBoard::default();
+    if column.is_none() && sprint.is_none() && labels.is_none() {
+        return Ok(out);
+    }
+    let project = project.ok_or_else(|| {
+        service::invalid("only tasks of a project have a column, a sprint or labels: set belongs_to to a project")
+    })?;
+    let (board, columns) = {
+        let mut conn = st.pool.acquire().await?;
+        let board = boards::root(&mut conn, project).await?;
+        (board, boards::columns(&mut conn, board).await?)
+    };
+    let unknown = |what: &str, name: &str, known: Vec<&str>| {
+        service::invalid(format!(
+            "no {what} called {name:?}. There are: {}",
+            known.join(", ")
+        ))
+    };
+    if let Some(name) = column {
+        let found = columns
+            .iter()
+            .find(|c| match_key(&c.name) == match_key(&name));
+        let c = found.ok_or_else(|| {
+            unknown(
+                "column",
+                &name,
+                columns.iter().map(|c| c.name.as_str()).collect(),
+            )
+        })?;
+        out.column = Some((c.id, c.name.clone()));
+    }
+    if let Some(name) = sprint {
+        let open: Vec<boards::Sprint> = boards::sprints(&st.pool, board)
+            .await?
+            .into_iter()
+            .filter(|s| s.closed_at.is_none())
+            .collect();
+        let day = today(st.cfg.tz).to_string();
+        out.sprint = Some(match match_key(&name).as_str() {
+            "" | "backlog" | "none" => None,
+            key => {
+                let current =
+                    matches!(key, "current" | "currentsprint" | "active" | "now" | "this");
+                let found = open.iter().find(|s| {
+                    if current {
+                        s.starts_on <= day
+                    } else {
+                        match_key(&s.name) == key
+                    }
+                });
+                let names = open.iter().map(|s| s.name.as_str()).collect();
+                Some(
+                    found
+                        .ok_or_else(|| unknown("open sprint", &name, names))?
+                        .id,
+                )
+            }
+        });
+    }
+    if let Some(names) = labels {
+        let mut ids = vec![];
+        for name in names {
+            ids.push(
+                boards::add_label(&st.pool, project, boards::LabelBody { name, color: None })
+                    .await?,
+            );
+        }
+        out.labels = Some(ids);
+    }
+    Ok(out)
 }
 
 async fn one_task(st: &AppState, id: i64, day: NaiveDate) -> anyhow::Result<TaskView> {
@@ -485,16 +633,18 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
                 Some(d) => Some(parse_day(&d, day)?),
                 None => None,
             };
+            let project = if let Place::Project(id, ..) = &at {
+                Some(*id)
+            } else {
+                None
+            };
+            let card = on_board(st, project, &a).await?;
             let id = service::tasks::create(
                 pool,
                 NewTask {
                     title,
                     notes: a.filled("notes").unwrap_or_default(),
-                    project_id: if let Place::Project(id, ..) = &at {
-                        Some(*id)
-                    } else {
-                        None
-                    },
+                    project_id: project,
                     area: if let Place::Area(k) = &at {
                         Some(k.to_string())
                     } else {
@@ -503,6 +653,11 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
                     status: a.filled("status"),
                     due_date: due.map(|d| d.to_string()),
                     due_time: a.filled("due_time"),
+                    column_id: card.column.map(|c| c.0),
+                    sprint_id: card.sprint.flatten(),
+                    points: a.number("points"),
+                    labels: card.labels.unwrap_or_default(),
+                    checklist: a.list("checklist").unwrap_or_default(),
                 },
             )
             .await?;
@@ -524,6 +679,8 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
                 notes: a.text("notes"),
                 status: a.filled("status").filter(|s| *s != old.status),
                 due_time: a.text("due_time").map(Some),
+                blocked: a.text("blocked_by").map(Some),
+                points: a.text("points").map(|_| a.number("points")),
                 ..Default::default()
             };
             if let Some(d) = a.text("due_date") {
@@ -539,6 +696,18 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
                     Place::Area(k) => p.area = Some(Some(k.to_string())),
                 }
             }
+            let project = match (p.project_id, &p.area) {
+                (_, Some(Some(_))) => None,
+                (Some(new), _) => new,
+                _ => old.project_id,
+            };
+            let card = on_board(st, project, &a).await?;
+            (p.sprint_id, p.labels) = (card.sprint, card.labels);
+            let moved = card.column.map(|(id, name)| {
+                p.column_id = Some(Some(id));
+                p.status = None; // the column decides
+                name
+            });
             let status = p.status.clone();
             let warning = service::tasks::update(pool, id, p).await?;
             let t = one_task(st, id, day).await?;
@@ -549,10 +718,16 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
                 None => "Updated",
             };
             Outcome::change(
-                format!("{verb} “{}”", t.title),
+                match moved {
+                    Some(column) => format!("Moved “{}” to {column}", t.title),
+                    None => format!("{verb} “{}”", t.title),
+                },
                 t.context_href.clone(),
                 json!({ "updated": task_json(&t), "warning": warning }),
-                Undo::PatchTask { id, patch: before },
+                Undo::PatchTask {
+                    id,
+                    patch: Box::new(before),
+                },
             )
         }
 
@@ -565,6 +740,134 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
                 t.context_href,
                 json!({ "deleted": t.title }),
                 Undo::RestoreTask { id },
+            )
+        }
+
+        "read_board" => {
+            let Place::Project(id, name, slug) = place(st, &a.need("project")?).await? else {
+                return Err(service::invalid("only projects have a board"));
+            };
+            let (board, columns) = {
+                let mut conn = pool.acquire().await?;
+                let board = boards::root(&mut conn, id).await?;
+                (board, boards::columns(&mut conn, board).await?)
+            };
+            let sprints = boards::sprints(pool, board).await?;
+            let all = queries::projects(pool).await?;
+            let f = TaskFilter {
+                project_ids: Some(queries::project_family(&all, id)),
+                include_done: true,
+                by_position: true,
+                ..Default::default()
+            };
+            let cards = queries::tasks(pool, &f, day).await?;
+            let sprint_of = |c: &TaskView| sprints.iter().find(|s| Some(s.id) == c.sprint_id);
+            let columns: Vec<Value> = columns
+                .iter()
+                .map(|col| {
+                    let here: Vec<&TaskView> = cards
+                        .iter()
+                        .filter(|c| boards::column_for(&columns, &c.status, c.column_id).is_some_and(|x| x.id == col.id))
+                        .collect();
+                    // finished work adds up: its newest few are enough
+                    let shown = if col.status == "done" { 8 } else { 60 };
+                    let list: Vec<Value> = here[here.len().saturating_sub(shown)..]
+                        .iter()
+                        .map(|c| {
+                            let mut v = task_json(c);
+                            if let Some(s) = sprint_of(c) {
+                                v["sprint"] = json!(s.name);
+                            }
+                            v
+                        })
+                        .collect();
+                    json!({ "column": col.name, "means": col.status, "limit": col.wip_limit, "count": here.len(), "cards": list })
+                })
+                .collect();
+            let sprints: Vec<Value> = sprints
+                .iter()
+                .filter(|s| s.closed_at.is_none())
+                .map(|s| {
+                    let mine: Vec<&TaskView> = cards.iter().filter(|c| c.sprint_id == Some(s.id)).collect();
+                    json!({ "name": s.name, "goal": s.goal, "from": s.starts_on, "to": s.ends_on, "cards": mine.len(),
+                        "done": mine.iter().filter(|c| c.status == "done").count(),
+                        "current": s.starts_on <= day.to_string() })
+                })
+                .collect();
+            let mut o = Outcome::read(
+                format!("Looked at the {name} board"),
+                json!({ "project": name, "columns": columns, "open_sprints": sprints }),
+            );
+            o.href = Some(format!("/projects/{slug}"));
+            o
+        }
+
+        "read_expenses" => {
+            let month = match a.filled("month") {
+                Some(m) => Some(
+                    Month::parse(&m).ok_or_else(|| service::invalid("month must be YYYY-MM"))?,
+                ),
+                None => None,
+            };
+            let Some(r) = report::load(pool, None, month, day).await? else {
+                return Ok(Outcome::read(
+                    "Looked at the expenses",
+                    json!("No expenses yet. They are uploaded on the Expenses page."),
+                ));
+            };
+            let money = |c: i64| (c as f64 / 100.0).round();
+            let categories: Vec<Value> = r
+                .rows
+                .iter()
+                .map(|x| {
+                    json!({ "category": x.category.name, "spent": money(x.now), "usual": x.usual.map(money),
+                        "budget": x.category.budget.map(money) })
+                })
+                .collect();
+            let mut o = Outcome::read(
+                format!("Looked at the expenses of {}", r.month.long()),
+                json!({ "month": r.month.long(), "month_is_over": r.month < Month::of(day), "currency": r.currency,
+                    "spent": money(r.spent), "usual_per_month": r.usual.map(money), "usual_by_this_day": r.usual_by_today.map(money),
+                    "income": money(r.income), "categories": categories,
+                    "where_to_save": r.tips.iter().map(|t| format!("{}. {}", t.title, t.detail)).collect::<Vec<_>>(),
+                    "regular_payments": r.regular.iter().map(|p| json!({ "to": p.name, "amount": p.amount as f64 / 100.0,
+                        "every": if p.yearly { "year" } else { "month" } })).collect::<Vec<_>>(),
+                    "spent_per_month": r.window.iter().zip(&r.totals).map(|(m, t)| json!({ "month": m.to_string(), "spent": money(*t) })).collect::<Vec<_>>() }),
+            );
+            o.href = Some(format!("/expenses?month={}", r.month));
+            o
+        }
+
+        "search_payments" => {
+            let to = match a.filled("to") {
+                Some(d) => parse_day(&d, day)?,
+                None => day,
+            };
+            let from = match a.filled("from") {
+                Some(d) => parse_day(&d, day)?,
+                None => Month::of(to).plus(-11).first_day(),
+            };
+            let (query, category) = (
+                a.filled("query").unwrap_or_default(),
+                a.filled("category").unwrap_or_default(),
+            );
+            let found = report::search(pool, &query, &category, from, to).await?;
+            let what = [query, category]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Outcome::read(
+                if what.is_empty() {
+                    "Looked through the payments".into()
+                } else {
+                    format!("Looked for payments: {what}")
+                },
+                if found.is_empty() {
+                    json!("No payments match. Categories are listed by read_expenses.")
+                } else {
+                    json!({ "from": from.to_string(), "to": to.to_string(), "found": found })
+                },
             )
         }
 
@@ -774,7 +1077,7 @@ mod tests {
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 13);
         let src = include_str!("tools.rs");
         for n in names {
             assert!(
@@ -854,5 +1157,99 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn cards_and_spending() {
+        let (_dir, st) = AppState::for_tests().await;
+        sqlx::query("INSERT INTO projects (id, slug, name, folder_path, tag_key) VALUES (1,'hud','Hud','Projects/Hud','hud')")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        let st = &st;
+        let call = |name: &'static str, arguments: Value| async move {
+            run(
+                st,
+                &ToolCall {
+                    id: "c".into(),
+                    name: name.into(),
+                    arguments,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())
+        };
+        let made = call(
+            "create_task",
+            json!({ "title": "Lens", "belongs_to": "Hud", "column": "doing", "labels": "Optics, Urgent", "points": "3", "checklist": "- ask\n- pay" }),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let t = &made.result["created"];
+        assert_eq!(
+            (&t["status"], &t["points"], &t["checklist"]),
+            (&json!("doing"), &json!(3.0), &json!("0 of 2 done"))
+        );
+        assert_eq!(t["labels"], json!(["Optics", "Urgent"]));
+
+        let id = &t["id"];
+        let moved = call(
+            "update_task",
+            json!({ "id": id, "column": "Done", "status": "todo", "blocked_by": "customs" }),
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(moved.label, "Moved “Lens” to Done");
+        assert_eq!(moved.result["updated"]["status"], "done"); // the column decides
+        undo(st, moved.undo.unwrap()).await.unwrap();
+        let board = call("read_board", json!({ "project": "hud" }))
+            .await
+            .ok()
+            .unwrap()
+            .result;
+        assert_eq!(board["columns"][1]["cards"][0]["title"], "Lens");
+        assert!(board["columns"][1]["cards"][0].get("blocked_by").is_none());
+
+        // refusals name what there is
+        let e = call("update_task", json!({ "id": id, "column": "Shipping" }))
+            .await
+            .err()
+            .unwrap();
+        assert!(e.contains("Doing"), "{e}");
+        let e = call("create_task", json!({ "title": "x", "sprint": "current" }))
+            .await
+            .err()
+            .unwrap();
+        assert!(e.contains("project"), "{e}");
+
+        let none = call("read_expenses", json!({})).await.ok().unwrap().result;
+        assert!(none.as_str().unwrap().contains("No expenses yet"));
+        for (day, amount) in [("2026-01-04", 12.5), ("2026-02-04", 30.0)] {
+            let e =
+                json!({ "day": day, "amount": amount, "description": "Cafe", "category": "Food" });
+            service::expenses::create(&st.pool, serde_json::from_value(e).unwrap())
+                .await
+                .unwrap();
+        }
+        let r = call("read_expenses", json!({ "month": "2026-02" }))
+            .await
+            .ok()
+            .unwrap()
+            .result;
+        assert_eq!(
+            (&r["spent"], &r["categories"][0]["category"]),
+            (&json!(30.0), &json!("Food"))
+        );
+        let r = call(
+            "search_payments",
+            json!({ "query": "cafe", "from": "2026-01-01", "to": "2026-12-31" }),
+        )
+        .await
+        .ok()
+        .unwrap()
+        .result;
+        assert_eq!(r["found"][0]["total"], 42.5);
     }
 }

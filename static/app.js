@@ -59,6 +59,7 @@ const pages = new Map(); // url -> {at, page}: what hovering a link fetched
 const PREFETCH_TTL = 5000;
 let here = location.pathname + location.search;
 let turn = 0;
+let dragging = null; // set by board.js: a page must not change under a drag
 
 function fetchPage(url) {
   const hit = pages.get(url);
@@ -83,6 +84,7 @@ function swapIn(html) {
   }
   $('[name=target]').value = chosen; // the task dialog may be open
   document.title = next.title;
+  document.dispatchEvent(new Event('swapped'));
   return true;
 }
 
@@ -115,6 +117,7 @@ function keepFocus() {
   return (keepText = true) => {
     const n = $(`[data-focus-key="${key}"]`);
     if (!n) { return; }
+    if (value === undefined) { n.focus({ preventScroll: true }); return; } // a card, not a field
     if (keepText) { n.value = value; }
     n.focus({ preventScroll: true });
     if (keepText) { n.setSelectionRange(s, e); }
@@ -125,17 +128,19 @@ function keepFocus() {
  *  that would throw away something half-typed. */
 async function refresh({ background = false, clearField = false } = {}) {
   pages.clear();
-  const unsaved = () => $$('.canvas :is(input:not([type=hidden], [type=checkbox]), textarea)').some((i) => !i.dataset.focusKey && i.value !== i.defaultValue);
+  const unsaved = () => $$('.canvas :is(input:not([type=hidden], [type=checkbox], [data-card-filter]), textarea)').some((i) => !i.dataset.focusKey && i.value !== i.defaultValue);
   if (background && (unsaved() || dragging)) { return; }
   const mine = ++turn;
   const page = await fetchPage(here).catch(() => null);
   if (!page || mine !== turn || (background && dragging)) { return; }
   const focus = keepFocus();
   const top = $('.canvas').scrollTop;
-  const shelves = $$('.shelf').map((s) => s.scrollLeft);
+  const scrolled = $$('.shelf, [data-keep-scroll]').map((s) => [s.scrollLeft, s.scrollTop]);
+  const folds = $$('.canvas details').map((d) => d.open);
   if (!swapIn(page.html)) { return; }
+  $$('.canvas details').forEach((d, i) => { d.open = folds[i] ?? d.open; });
   $('.canvas').scrollTop = top;
-  $$('.shelf').forEach((s, i) => { s.scrollLeft = shelves[i] || 0; });
+  $$('.shelf, [data-keep-scroll]').forEach((s, i) => { [s.scrollLeft, s.scrollTop] = scrolled[i] || [0, 0]; });
   focus(!clearField);
 }
 let refreshTimer;
@@ -189,33 +194,10 @@ function applyFilters(f) {
 }
 
 // ------------------------------------------------------------------ tasks
-const taskData = (row) => ({ ...row.dataset, id: row.dataset.taskId });
-const taskForm = $('[data-task-form]');
-const taskDialog = $('#task-dialog');
-
-/** Open the editor: with a task to edit it, without an id to make a new one. */
-function openTask(d = {}) {
-  const f = taskForm.elements;
-  f.id.value = d.id || '';
-  f.title.value = d.title || '';
-  f.notes.value = d.notes || '';
-  f.status.value = d.status || 'todo';
-  f.due_date.value = d.due || '';
-  f.due_time.value = d.time || '';
-  f.target.value = d.project ? `project:${d.project}` : d.area ? `area:${d.area}` : '';
-  const src = d.source || '';
-  const more = src.startsWith('Reminders') ? '. Finishing it here also completes it there.' : src.startsWith('Notes') ? ', from a checklist.' : '';
-  $('[data-task-source]').textContent = src && !src.startsWith('AndreiOS') ? `From ${src}${more}` : '';
-  $('[data-task-delete]').hidden = !d.id;
-  taskDialog.showModal();
-  f.title.focus();
-}
-
 /** Where a new task belongs, judging by the page. */
 function taskDefaults() {
   const area = here.match(/^\/area\/(\w+)/)?.[1];
-  const board = $('[data-pin-note]');
-  return { project: board?.dataset.pinNote, area };
+  return { project: $('[data-project]')?.dataset.project, area };
 }
 
 function setDone(id, done) {
@@ -237,84 +219,18 @@ on('change', '[data-task-toggle]', async (e, box) => {
     fail(err);
   }
 });
-on('click', '[data-task-open]', (e, b) => openTask(taskData(b.closest('[data-task-id]'))));
-on('click', '.task-card', (e, c) => openTask(taskData(c)));
 on('click', '[data-new-task]', () => openTask(taskDefaults()));
-
-taskForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const f = taskForm.elements;
-  const [kind, target] = f.target.value.split(':');
-  const body = {
-    title: f.title.value, notes: f.notes.value, status: f.status.value,
-    due_date: f.due_date.value || null, due_time: f.due_time.value || null,
-  };
-  if (kind === 'project') { body.project_id = Number(target); } else if (kind === 'area') { body.area = target; } else { body.project_id = null; body.area = null; }
-  try {
-    await (f.id.value ? api('PATCH', `/api/tasks/${f.id.value}`, body) : api('POST', '/api/tasks', body));
-    taskDialog.close();
-    refresh();
-  } catch (err) { fail(err); }
-});
-on('click', '[data-task-delete]', async () => {
-  const { id, title } = taskForm.elements;
-  try {
-    await api('DELETE', `/api/tasks/${id.value}`);
-    const url = `/api/tasks/${id.value}/restore`;
-    toast(`Deleted: ${title.value}`, { action: 'Undo', run: () => api('POST', url).then(() => refresh()).catch(fail) });
-    taskDialog.close();
-    refresh();
-  } catch (err) { fail(err); }
-});
 
 on('submit', '[data-add-task]', async (e, f) => {
   e.preventDefault();
   const v = Object.fromEntries(new FormData(f));
   if (!v.title.trim()) { return; }
-  if (v.project_id) { v.project_id = Number(v.project_id); }
+  for (const k of ['project_id', 'column_id', 'sprint_id']) { if (v[k]) { v[k] = Number(v[k]); } }
   if (v.due_date === 'today') { v.due_date = new Date().toLocaleDateString('sv'); } // sv: YYYY-MM-DD
   try {
     await api('POST', '/api/tasks', v);
     refresh({ clearField: true });
   } catch (err) { fail(err); }
-});
-
-// ------------------------------------------------------------------ Kanban
-let dragging = null;
-on('dragstart', '.task-card', (e, card) => {
-  dragging = card;
-  e.dataTransfer.effectAllowed = 'move';
-  e.dataTransfer.setData('text/plain', card.dataset.title);
-  requestAnimationFrame(() => card.classList.add('is-dragging')); // after the drag image is taken
-});
-on('dragend', '.task-card', (e, card) => {
-  card.classList.remove('is-dragging');
-  $$('.is-over').forEach((z) => z.classList.remove('is-over'));
-  dragging = null;
-});
-on('dragover', '[data-column]', (e, col) => {
-  if (!dragging) { return; }
-  e.preventDefault();
-  const zone = $('[data-dropzone]', col);
-  $$('.is-over').forEach((z) => z !== zone && z.classList.remove('is-over'));
-  zone.classList.add('is-over');
-  const below = $$('.task-card:not(.is-dragging)', zone).find((c) => {
-    const r = c.getBoundingClientRect();
-    return e.clientY < r.top + r.height / 2;
-  });
-  if (dragging.nextElementSibling !== (below || null) || dragging.parentNode !== zone) { zone.insertBefore(dragging, below || null); }
-});
-on('drop', '[data-column]', async (e, col) => {
-  if (!dragging) { return; }
-  e.preventDefault();
-  const card = dragging;
-  const at = (c) => (c ? Number(c.dataset.position) : null);
-  const [p, n] = [at(card.previousElementSibling), at(card.nextElementSibling)];
-  const position = p !== null && n !== null ? (p + n) / 2 : p !== null ? p + 1 : n !== null ? n - 1 : 1;
-  const status = col.dataset.column;
-  Object.assign(card.dataset, { position, status });
-  $$('[data-column]').forEach((c) => { $('[data-count]', c).textContent = $$('.task-card', c).length; });
-  try { await api('PATCH', `/api/tasks/${card.dataset.taskId}`, { status, position }); refreshSoon(300); } catch (err) { fail(err); refresh(); }
 });
 
 // ------------------------------------------------------------------ command palette
@@ -375,7 +291,7 @@ async function search() {
     ['Notes', (r.results || []).map((n) => hit('wiki', n.title, n.folder, () => (pick ? pick(n.slug) : visit(`/wiki/${n.slug}`)), n.snippet ? marked(n.snippet) : null))],
     ['Go to', places],
     ['Tasks', (r.tasks || []).map((t) => hit('check', t.title, [t.context, t.due_label].filter(Boolean).join(' · '),
-      () => openTask({ id: t.id, title: t.title, notes: t.notes, status: t.status, project: t.project_id, area: t.area, due: t.due_date, time: t.due_time, source: t.source_label })))],
+      () => openTask({ id: t.id })))],
     ['Library', (r.titles || []).map((t) => hit('library', t.title, t.year, () => visit(`/library/${t.id}`)))],
     ['Do', commands],
   ]);
@@ -405,7 +321,6 @@ document.addEventListener('keydown', (e) => {
   if (mod && !e.shiftKey && !e.altKey && e.key === 'k') { e.preventDefault(); palette.open ? palette.close() : openPalette(); return; }
   if (mod && !e.shiftKey && !e.altKey && e.key === 'j') { e.preventDefault(); toggleAssistant(); return; }
   if (e.key === 'Escape' && !$('dialog[open]') && assistantOpen()) { toggleAssistant(false); return; }
-  if (e.key === 'Enter' && e.target.matches('.task-card')) { openTask(taskData(e.target)); return; }
   if (mod || e.altKey || $('dialog[open]') || e.target.closest('input, textarea, select, [contenteditable]')) { return; }
   if (e.key === '/') { e.preventDefault(); openPalette(); }
   if (e.key === 'n') { e.preventDefault(); openTask(taskDefaults()); }
@@ -524,6 +439,39 @@ function toggleAssistant(open = !assistantOpen(), focus = true) {
   if (focus) { composer.elements.message.focus({ preventScroll: true }); }
 }
 on('click', '[data-assistant]', () => toggleAssistant());
+
+// Its width is the user's: drag the line on its left, or use the arrow keys on
+// it. The stylesheet keeps it within what the window has room for.
+const grip = $('[data-grip]');
+const WIDTH = 420;
+function setPanelWidth(px, save = true) {
+  const width = px && Math.max(320, Math.round(px));
+  document.documentElement.style.setProperty('--assistant-w', `${width || WIDTH}px`);
+  grip.setAttribute('aria-valuenow', Math.round(panel.offsetWidth));
+  if (save) { try { width ? localStorage.setItem('assistant-width', width) : localStorage.removeItem('assistant-width'); } catch { /* private mode */ } }
+}
+grip.addEventListener('pointerdown', (e) => {
+  if (e.button) { return; }
+  e.preventDefault();
+  grip.focus({ preventScroll: true });
+  grip.setPointerCapture(e.pointerId);
+  document.body.classList.add('is-resizing');
+  const from = panel.offsetWidth + e.clientX;
+  const move = (m) => setPanelWidth(from - m.clientX, false);
+  grip.addEventListener('pointermove', move);
+  grip.addEventListener('lostpointercapture', () => {
+    grip.removeEventListener('pointermove', move);
+    document.body.classList.remove('is-resizing');
+    setPanelWidth(panel.offsetWidth); // what it really became, not how far the pointer went
+  }, { once: true });
+});
+grip.addEventListener('dblclick', () => setPanelWidth(null));
+grip.addEventListener('keydown', (e) => {
+  const by = { ArrowLeft: 32, ArrowRight: -32 }[e.key];
+  if (by) { e.preventDefault(); setPanelWidth(panel.offsetWidth + by); }
+  if (e.key === 'Home') { e.preventDefault(); setPanelWidth(null); }
+});
+try { setPanelWidth(Number(localStorage.getItem('assistant-width')) || null, false); } catch { /* private mode */ }
 
 async function loadModels() {
   try {

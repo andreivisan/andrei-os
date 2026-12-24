@@ -2,6 +2,8 @@
 //! the web UI or from the assistant. Validation lives in one place, so a
 //! local model can never do something the UI would refuse.
 
+pub mod boards;
+pub mod expenses;
 pub mod library;
 pub mod notes;
 pub mod tasks;

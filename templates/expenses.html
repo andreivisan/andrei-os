@@ -1,0 +1,161 @@
+{% extends "base.html" %}
+{% block main_class %}content--project{% endblock %}
+{% block sheet %}
+<header class="sky-head" data-expenses data-today="{{ today }}">
+  <div class="sky-head__text"><h1>Expenses</h1></div>
+  <input type="file" hidden data-expense-file accept=".xlsx,.xls,.xlsm,.xlsb,.ods,.csv,.tsv,.txt">
+  {% if view.is_some() %}
+  <span class="btn-row">
+    <button type="button" class="pill" data-expense-new><svg class="i"><use href="#i-plus"/></svg>Add one</button>
+    <button type="button" class="pill" data-expense-upload><svg class="i"><use href="#i-up"/></svg>Upload a file</button>
+  </span>
+  {% endif %}
+</header>
+
+{% if let Some(v) = view %}
+<datalist id="expense-categories">{% for c in v.all %}<option value="{{ c.name }}"></option>{% endfor %}</datalist>
+<template data-category-options>{% for c in v.all %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}</template>
+
+<div class="board-tools">
+  {% if let Some(m) = v.previous %}<a class="pill pill--icon" href="{{ v.at(m) }}" aria-label="{{ m.long() }}"><svg class="i"><use href="#i-back"/></svg></a>{% else %}<span class="pill pill--icon is-off"><svg class="i"><use href="#i-back"/></svg></span>{% endif %}
+  <form action="/expenses" data-filters class="month-form">
+    <select name="month" class="glass-field" aria-label="Month">{% for m in v.months %}<option value="{{ m }}" {% if *m == v.r.month %}selected{% endif %}>{{ m.long() }}</option>{% endfor %}</select>
+    {% if v.r.currencies.len() > 1 %}<select name="currency" class="glass-field" aria-label="Currency">{% for c in v.r.currencies %}<option {% if *c == v.r.currency %}selected{% endif %}>{{ c }}</option>{% endfor %}</select>{% endif %}
+  </form>
+  {% if let Some(m) = v.next %}<a class="pill pill--icon" href="{{ v.at(m) }}" aria-label="{{ m.long() }}"><svg class="i"><use href="#i-forward"/></svg></a>{% else %}<span class="pill pill--icon is-off"><svg class="i"><use href="#i-forward"/></svg></span>{% endif %}
+</div>
+
+<div class="stack-cards">
+  <div class="tiles">
+    <div class="tile-num"><span class="meta">Spent in {{ v.r.month.long() }}</span><b>{{ v.whole(v.r.spent) }} <small>{{ v.r.currency }}</small></b><span class="meta">{% if let Some((text, more)) = v.compared %}<span class="{% if *more %}is-overdue{% endif %}">{{ text }}</span>{% else %}the first month here{% endif %}</span></div>
+    {% if let Some((left, share)) = v.left %}
+    <div class="tile-num"><span class="meta">Left over</span><b>{{ left }} <small>{{ v.r.currency }}</small></b><span class="meta">{{ share }}</span></div>
+    {% endif %}
+    <div class="tile-num"><span class="meta">Above your usual</span><b>{{ v.whole(v.r.above_usual) }} <small>{{ v.r.currency }}</small></b><span class="meta">{% if v.r.above_count > 0 %}in {{ v.r.above_count }} {% if v.r.above_count == 1 %}category{% else %}categories{% endif %}{% else %}nothing stands out{% endif %}</span></div>
+    {% if !v.r.regular.is_empty() %}
+    <div class="tile-num"><span class="meta">Regular payments</span><b>{{ v.regular_year }} <small>{{ v.r.currency }}</small></b><span class="meta">a year, {{ v.r.regular.len() }} of them</span></div>
+    {% endif %}
+  </div>
+
+  <figure class="card chart">
+    <figcaption><h2 class="label">Month by month<span class="count">{{ v.r.currency }}</span></h2>
+      <span class="legend">{% for (slot, name) in v.legend %}<span class="key c-{{ slot }}">{{ name }}</span>{% endfor %}</span></figcaption>
+    <div class="plot plot--stacks">
+      {% for (y, l) in v.ticks %}<span class="tick" style="top:{{ y }}%">{{ l }}</span>{% endfor %}
+      <div class="marks">
+        {% for s in v.stacks %}
+        <a class="mark {% if s.shown %}is-shown{% endif %}" href="{{ s.href }}" aria-label="{{ s.title }}: {{ s.total }} {{ v.r.currency }}">
+          <span class="stackbar" style="height:{{ s.height()|fmt("{:.2}") }}%">{% for (h, slot, _, _) in s.parts %}<span class="c-{{ slot }}" style="flex-grow:{{ h|fmt("{:.3}") }}"></span>{% endfor %}</span>
+          <span class="tip"><b>{{ s.title }}</b>{% for (_, slot, name, amount) in s.parts.iter().rev() %}<span class="tip__row"><span class="key c-{{ slot }}">{{ name }}</span><span>{{ amount }}</span></span>{% endfor %}<span class="tip__row tip__sum"><span>Total</span><span>{{ s.total }}</span></span></span>
+        </a>
+        {% endfor %}
+      </div>
+    </div>
+    <div class="axis" aria-hidden="true">{% for s in v.stacks %}<span class="{% if s.shown %}is-shown{% endif %}">{{ s.label }}{% if let Some(y) = s.year %}<small>{{ y }}</small>{% endif %}</span>{% endfor %}</div>
+  </figure>
+
+  <div class="split">
+    <section class="card">
+      <h2 class="label">Where it went</h2>
+      <div class="cat-lines">
+        {% for l in v.lines %}
+        <div class="cat">
+          <a href="{{ v.at(v.r.month) }}&amp;category={{ l.id }}#payments"><span class="key c-{{ l.slot }}">{{ l.name }}</span></a>
+          <span class="cat__amount">{{ l.amount }}</span>
+          <button type="button" class="ghost" data-category-edit="{{ l.id }}" data-name="{{ l.name }}" data-kind="{{ l.kind }}" data-budget="{% if let Some(b) = l.budget %}{{ b }}{% endif %}" aria-label="Edit {{ l.name }}: budget, name"><svg class="i"><use href="#i-more"/></svg></button>
+          <span class="meter {% if l.over %}meter--over{% endif %} c-{{ l.slot }}"><span style="width:{{ l.width }}%"></span></span>
+          <span class="meta cat__note {% if l.over %}is-overdue{% endif %}">{{ l.note }}</span>
+        </div>
+        {% else %}
+        <p class="empty">Nothing spent this month.</p>
+        {% endfor %}
+      </div>
+    </section>
+    <section class="card">
+      <h2 class="label">Where you can save</h2>
+      {% for t in v.r.tips %}
+      <div class="saving"><svg class="i"><use href="#i-{{ t.icon }}"/></svg><div>
+        {% if let Some(c) = t.category %}<a href="{{ v.at(v.r.month) }}&amp;category={{ c }}#payments">{{ t.title }}</a>{% else if let Some(s) = t.search %}<a href="{{ v.at(v.r.month) }}&amp;q={{ s|urlencode }}#payments">{{ t.title }}</a>{% else %}<span>{{ t.title }}</span>{% endif %}
+        <p class="meta">{{ t.detail }}</p></div></div>
+      {% else %}
+      <p class="empty">{% if v.r.usual.is_some() %}Nothing stands out this month.{% else %}This compares a month with the ones before it, so it needs at least two.{% endif %}</p>
+      {% endfor %}
+      {% if !v.r.regular.is_empty() %}
+      <h3 class="label label--sub">Regular payments</h3>
+      <div class="list">
+        {% for p in v.r.regular %}
+        <div class="row row--tight"><a class="row__text" href="{{ v.at(v.r.month) }}&amp;q={{ p.search|urlencode }}#payments">{{ p.name }}</a><span class="meta">{{ v.exact(p.amount) }} {% if p.yearly %}a year{% else %}a month{% endif %}</span></div>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </section>
+  </div>
+
+  <section class="card">
+    <h2 class="label">Costs per category and month<span class="count">{{ v.r.currency }}</span></h2>
+    <div class="grid-wrap" data-keep-scroll>
+      <table class="grid">
+        <thead><tr><th scope="col">Category</th>{% for s in v.stacks %}<th scope="col" class="{% if s.shown %}is-shown{% endif %}">{{ s.label }}</th>{% endfor %}<th scope="col">Average</th></tr></thead>
+        <tbody>
+          {% for r in v.table %}
+          <tr><th scope="row"><span class="key c-{{ r.slot }}">{{ r.name }}</span></th>{% for (amount, shade, href) in r.cells %}<td style="--shade:{{ shade }}%">{% if !amount.is_empty() %}<a href="{{ href }}#payments" data-no-prefetch>{{ amount }}</a>{% endif %}</td>{% endfor %}<td>{{ r.average }}</td></tr>
+          {% endfor %}
+        </tbody>
+        <tfoot><tr><th scope="row">Total</th>{% for t in v.totals %}<td>{{ t }}</td>{% endfor %}<td>{{ v.average }}</td></tr></tfoot>
+      </table>
+    </div>
+  </section>
+
+  <section class="card" id="payments">
+    <div class="section__head">
+      <h2 class="label">Payments<span class="count">{{ v.payments_sum }} {{ v.r.currency }}</span></h2>
+      {% if v.filtered %}<a class="btn btn--small" href="{{ v.at(v.r.month) }}#payments">Show all</a>{% endif %}
+    </div>
+    <form class="filters" action="/expenses" data-filters>
+      <input type="hidden" name="month" value="{{ v.r.month }}">
+      {% if v.r.currencies.len() > 1 %}<input type="hidden" name="currency" value="{{ v.r.currency }}">{% endif %}
+      <input type="search" name="q" value="{{ v.q }}" placeholder="Search the months shown" aria-label="Search payments" autocomplete="off" data-focus-key="filter">
+      <select name="category" aria-label="Category"><option value="">Every category</option>{% for c in v.all %}<option value="{{ c.id }}" {% if c.id == v.category %}selected{% endif %}>{{ c.name }}</option>{% endfor %}</select>
+    </form>
+    <div class="list">
+      {% for p in v.payments %}
+      <div class="row row--tight pay" data-expense="{{ p.id }}">
+        <span class="meta pay__day">{{ p.day }}</span>
+        <span class="row__text">{{ p.description }}</span>
+        <button type="button" class="link-btn pay__cat" data-recategorise="{{ p.category }}" title="Change the category">{% for c in v.all %}{% if c.id == p.category %}{{ c.name }}{% endif %}{% endfor %}</button>
+        <span class="pay__amount {% if p.received %}is-in{% endif %}">{% if p.received %}+{% endif %}{{ p.amount }}</span>
+        {% if p.typed %}<button type="button" class="ghost" data-expense-delete aria-label="Delete {{ p.description }}"><svg class="i"><use href="#i-close"/></svg></button>{% endif %}
+      </div>
+      {% else %}
+      <p class="empty">No payments match.</p>
+      {% endfor %}
+    </div>
+    {% if v.more %}<p class="meta">These are the newest {{ v.payments.len() }}. Search to find older ones.</p>{% endif %}
+  </section>
+
+  {% if !imports.is_empty() %}
+  <details class="card fold">
+    <summary class="label">Uploaded files<span class="count">{{ imports.len() }}</span></summary>
+    <div class="list">
+      {% for i in imports %}<div class="row"><span class="row__text">{{ i.file }}</span><span class="meta">{{ i.payments }} payments · {{ i.when }}</span><button type="button" class="btn btn--small btn--danger" data-import-remove="{{ i.id }}" data-name="{{ i.file }}" data-count="{{ i.payments }}">Remove</button></div>{% endfor %}
+    </div>
+  </details>
+  {% endif %}
+</div>
+
+{% else %}
+<button type="button" class="dropzone" data-expense-upload>
+  <svg class="i"><use href="#i-up"/></svg>
+  <b>Drop an Excel or CSV file here</b>
+  <span>or click to choose one. It stays on this Mac.</span>
+</button>
+<div class="split">
+  <section class="card"><h2 class="label">One payment per row</h2>
+    <p class="muted">A date, an amount and a category. A description helps to find subscriptions and double charges. Bank exports usually work as they are.</p>
+    <p class="meta"><a class="link" href="/expenses/example.csv" download>Download an example</a></p></section>
+  <section class="card"><h2 class="label">Or a table by month</h2>
+    <p class="muted">Categories down the side and months across the top, or the other way round. One sheet per month works too.</p>
+    <p class="meta"><button type="button" class="link-btn" data-expense-new>Type in the first expense instead</button></p></section>
+</div>
+{% endif %}
+{% endblock %}

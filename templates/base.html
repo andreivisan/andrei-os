@@ -8,6 +8,8 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/styles.css?v={{ layout.assets }}">
   <script src="/static/app.js?v={{ layout.assets }}" defer></script>
+  <script src="/static/board.js?v={{ layout.assets }}" defer></script>
+  <script src="/static/expenses.js?v={{ layout.assets }}" defer></script>
 </head>
 <body>
   {% include "icons.html" %}
@@ -19,6 +21,7 @@
         <a href="/tasks" {% if layout.active == "tasks" %}aria-current="page"{% endif %}><svg class="i"><use href="#i-check"/></svg>Tasks</a>
         <a href="/wiki" {% if layout.active == "wiki" %}aria-current="page"{% endif %}><svg class="i"><use href="#i-wiki"/></svg>Wiki</a>
         <a href="/library" {% if layout.active == "library" %}aria-current="page"{% endif %}><svg class="i"><use href="#i-library"/></svg>Library</a>
+        <a href="/expenses" {% if layout.active == "expenses" %}aria-current="page"{% endif %}><svg class="i"><use href="#i-expenses"/></svg>Expenses</a>
       </div>
       {% if !layout.projects.is_empty() %}
       <div class="nav">
@@ -56,6 +59,7 @@
   <button type="button" class="pill assistant-pill" data-assistant title="Assistant (⌘J)"><span class="ring" aria-hidden="true"></span>Assistant</button>
 
   <aside class="assistant" id="assistant" aria-label="Assistant" inert>
+    <div class="grip" data-grip role="separator" aria-orientation="vertical" aria-label="Width of the assistant" aria-valuemin="320" tabindex="0" title="Drag to resize, double-click to reset"></div>
     <header class="assistant__head">
       <span class="ring" aria-hidden="true"></span>
       <label class="picker"><span class="sr-only">Local model</span><select data-model><option>Looking for models…</option></select></label>
@@ -84,62 +88,7 @@
     <div class="palette__list" id="palette-list" role="listbox"></div>
   </dialog>
 
-  <dialog id="task-dialog" class="dialog" aria-labelledby="task-dialog-title">
-    <form method="dialog" class="dialog__form" data-task-form>
-      <h2 class="sr-only" id="task-dialog-title">Task</h2>
-      <input type="hidden" name="id">
-      <input class="dialog__title" name="title" required autocomplete="off" placeholder="What needs doing?" aria-label="Title">
-      <textarea name="notes" rows="3" placeholder="Notes" aria-label="Notes"></textarea>
-      <div class="field-row">
-        <label class="field"><span>Status</span>
-          <select name="status">
-            <option value="todo">To do</option><option value="doing">Doing</option><option value="done">Done</option>
-          </select>
-        </label>
-        <label class="field"><span>Due</span><input type="date" name="due_date"></label>
-        <label class="field"><span>Time</span><input type="time" name="due_time"></label>
-      </div>
-      <label class="field"><span>Belongs to</span>
-        <select name="target" data-swap="target">
-          <option value="">Inbox</option>
-          <optgroup label="Projects">
-            {% for p in layout.projects %}
-            <option value="project:{{ p.id }}">{% for _ in 0..p.depth %}— {% endfor %}{{ p.name }}</option>
-            {% endfor %}
-          </optgroup>
-          <optgroup label="Areas">
-            {% for (key, label) in layout.areas %}
-            <option value="area:{{ key }}">{{ label }}</option>
-            {% endfor %}
-          </optgroup>
-        </select>
-      </label>
-      <p class="meta" data-task-source></p>
-      <div class="dialog__actions">
-        <button type="button" class="btn btn--danger" data-task-delete>Delete</button>
-        <span class="spacer"></span>
-        <button type="button" class="btn" data-dialog-close>Cancel</button>
-        <button type="submit" class="btn btn--primary">Save</button>
-      </div>
-    </form>
-  </dialog>
-
-  <dialog id="note-dialog" class="dialog dialog--wide" aria-labelledby="note-dialog-title">
-    <form method="dialog" class="dialog__form" data-note-form>
-      <h2 class="sr-only" id="note-dialog-title">Note</h2>
-      <input type="hidden" name="slug">
-      <input class="dialog__title" name="title" required autocomplete="off" placeholder="Title" aria-label="Title">
-      <textarea name="markdown" rows="16" required placeholder="Markdown. Link other notes with [[Title]]." aria-label="Text"></textarea>
-      <label class="field" data-note-folder><span>Folder</span><input name="folder" placeholder="Learning/Rust" autocomplete="off"></label>
-      <div class="dialog__actions">
-        <button type="button" class="btn btn--danger" data-note-delete>Delete</button>
-        <span class="spacer"></span>
-        <button type="button" class="btn" data-dialog-close>Cancel</button>
-        <button type="submit" class="btn btn--primary">Save</button>
-      </div>
-    </form>
-  </dialog>
-
+{% include "dialogs.html" %}
   <div class="toasts" aria-live="polite"></div>
 </body>
 </html>

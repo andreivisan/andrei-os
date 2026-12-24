@@ -1,0 +1,194 @@
+  {# Dialogs live outside the part of the page that is swapped, so a refresh never closes one. #}
+  <dialog id="task-dialog" class="dialog dialog--card" aria-labelledby="task-dialog-title">
+    <form method="dialog" class="card-form" data-task-form>
+      <h2 class="sr-only" id="task-dialog-title">Task</h2>
+      <div class="card-form__main">
+        <textarea class="dialog__title" name="title" rows="1" required autocomplete="off" placeholder="What needs doing?" aria-label="Title"></textarea>
+        <p class="meta" data-task-source hidden></p>
+        <textarea name="notes" rows="3" placeholder="Notes" aria-label="Notes"></textarea>
+        <section class="stack stack--tight" data-existing>
+          <h3 class="label">Checklist<span class="count" data-check-count></span></h3>
+          <div class="checklist" data-checklist></div>
+          <input data-check-add placeholder="Add an item" aria-label="New checklist item" autocomplete="off">
+        </section>
+        <section class="stack stack--tight" data-existing>
+          <h3 class="label">Activity</h3>
+          <input data-comment-add placeholder="Write a comment" aria-label="New comment" autocomplete="off">
+          <div class="activity" data-activity></div>
+        </section>
+      </div>
+      <div class="card-form__side">
+        <label class="field"><span data-place-label>Status</span><select name="place"></select></label>
+        <label class="field"><span>Belongs to</span>
+          <select name="target" data-swap="target">
+            <option value="">Inbox</option>
+            <optgroup label="Projects">
+              {% for p in layout.projects %}
+              <option value="project:{{ p.id }}">{% for _ in 0..p.depth %}— {% endfor %}{{ p.name }}</option>
+              {% endfor %}
+            </optgroup>
+            <optgroup label="Areas">
+              {% for (key, label) in layout.areas %}
+              <option value="area:{{ key }}">{{ label }}</option>
+              {% endfor %}
+            </optgroup>
+          </select>
+        </label>
+        <div class="field-row">
+          <label class="field"><span>Due</span><input type="date" name="due_date"></label>
+          <label class="field"><span>Time</span><input type="time" name="due_time"></label>
+        </div>
+        <div class="field-row" data-on-board>
+          <label class="field"><span>Points</span><input name="points" inputmode="decimal" autocomplete="off" placeholder="–"></label>
+          <label class="field"><span>Sprint</span><select name="sprint"></select></label>
+        </div>
+        <div class="field" data-on-board>
+          <span class="field__head">Labels<button type="button" class="link-btn" data-labels-edit>Edit</button></span>
+          <div class="labels" data-card-labels></div>
+          <input data-label-add placeholder="New label" aria-label="New label" autocomplete="off">
+        </div>
+        <label class="field" data-existing><span>Blocked by</span><input name="blocked" autocomplete="off" placeholder="Nothing"></label>
+        <div class="card-form__more" data-existing>
+          <button type="button" class="btn btn--small" data-task-copy>Copy</button>
+          <button type="button" class="btn btn--small" data-task-archive>Archive</button>
+          <button type="button" class="btn btn--small btn--danger" data-task-delete>Delete</button>
+        </div>
+      </div>
+      <div class="dialog__actions">
+        <span class="meta" data-task-created></span>
+        <span class="spacer"></span>
+        <button type="button" class="btn" data-dialog-close data-new-only>Cancel</button>
+        <button type="submit" class="btn btn--primary" data-task-submit>Done</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="labels-dialog" class="dialog" aria-labelledby="labels-dialog-title">
+    <form method="dialog" class="dialog__form">
+      <h2 class="dialog__title" id="labels-dialog-title">Labels</h2>
+      <div class="stack stack--tight" data-label-list></div>
+      <div class="dialog__actions"><span class="spacer"></span><button class="btn btn--primary">Done</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="column-dialog" class="dialog" aria-labelledby="column-dialog-title">
+    <form method="dialog" class="dialog__form" data-column-form>
+      <h2 class="sr-only" id="column-dialog-title">Column</h2>
+      <input type="hidden" name="id">
+      <input class="dialog__title" name="name" required autocomplete="off" aria-label="Name">
+      <div class="field-row">
+        <label class="field"><span>Cards in it are</span>
+          <select name="status"><option value="todo">To do</option><option value="doing">Doing</option><option value="done">Done</option></select>
+        </label>
+        <label class="field"><span>Limit</span><input name="limit" type="number" min="1" placeholder="None"></label>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn--small" data-column-move="-1">Move left</button>
+        <button type="button" class="btn btn--small" data-column-move="1">Move right</button>
+        <button type="button" class="btn btn--small" data-column-archive>Archive its cards</button>
+      </div>
+      <div class="dialog__actions">
+        <button type="button" class="btn btn--danger" data-column-delete>Delete</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" data-dialog-close>Cancel</button>
+        <button type="submit" class="btn btn--primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="sprint-dialog" class="dialog" aria-labelledby="sprint-dialog-title">
+    <form method="dialog" class="dialog__form" data-sprint-form>
+      <h2 class="sr-only" id="sprint-dialog-title">Sprint</h2>
+      <input type="hidden" name="id">
+      <input class="dialog__title" name="name" required autocomplete="off" aria-label="Name">
+      <textarea name="goal" rows="2" placeholder="What should be true at the end?" aria-label="Goal"></textarea>
+      <div class="field-row">
+        <label class="field"><span>From</span><input type="date" name="starts_on" required></label>
+        <label class="field"><span>To</span><input type="date" name="ends_on" required></label>
+      </div>
+      <div class="dialog__actions">
+        <button type="button" class="btn btn--danger" data-sprint-delete>Delete</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" data-dialog-close>Cancel</button>
+        <button type="submit" class="btn btn--primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="finish-dialog" class="dialog" aria-labelledby="finish-dialog-title">
+    <form method="dialog" class="dialog__form" data-finish-form>
+      <h2 class="dialog__title" id="finish-dialog-title"></h2>
+      <input type="hidden" name="id">
+      <label class="field"><span data-finish-left></span><select name="next"></select></label>
+      <div class="dialog__actions">
+        <span class="spacer"></span>
+        <button type="button" class="btn" data-dialog-close>Cancel</button>
+        <button type="submit" class="btn btn--primary">Finish sprint</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="note-dialog" class="dialog dialog--wide" aria-labelledby="note-dialog-title">
+    <form method="dialog" class="dialog__form" data-note-form>
+      <h2 class="sr-only" id="note-dialog-title">Note</h2>
+      <input type="hidden" name="slug">
+      <input class="dialog__title" name="title" required autocomplete="off" placeholder="Title" aria-label="Title">
+      <textarea name="markdown" rows="16" required placeholder="Markdown. Link other notes with [[Title]]." aria-label="Text"></textarea>
+      <label class="field" data-note-folder><span>Folder</span><input name="folder" placeholder="Learning/Rust" autocomplete="off"></label>
+      <div class="dialog__actions">
+        <button type="button" class="btn btn--danger" data-note-delete>Delete</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" data-dialog-close>Cancel</button>
+        <button type="submit" class="btn btn--primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="import-dialog" class="dialog dialog--wide" aria-labelledby="import-dialog-title">
+    <form method="dialog" class="dialog__form" data-import-form>
+      <h2 class="dialog__title" id="import-dialog-title"></h2>
+      <div class="stack" data-import-body></div>
+      <div class="dialog__actions">
+        <span class="spacer"></span>
+        <button type="button" class="btn" data-dialog-close>Cancel</button>
+        <button type="submit" class="btn btn--primary" data-import-go>Import</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="expense-dialog" class="dialog" aria-labelledby="expense-dialog-title">
+    <form method="dialog" class="dialog__form" data-expense-form>
+      <h2 class="dialog__title" id="expense-dialog-title">New expense</h2>
+      <div class="field-row">
+        <label class="field"><span>Amount</span><input name="amount" inputmode="decimal" required autocomplete="off" placeholder="0.00"></label>
+        <label class="field"><span>Date</span><input type="date" name="day" required></label>
+      </div>
+      <label class="field"><span>What for</span><input name="description" autocomplete="off"></label>
+      <label class="field"><span>Category</span><input name="category" list="expense-categories" autocomplete="off" placeholder="Same as last time"></label>
+      <div class="dialog__actions">
+        <span class="spacer"></span>
+        <button type="button" class="btn" data-dialog-close>Cancel</button>
+        <button type="submit" class="btn btn--primary">Add</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="category-dialog" class="dialog" aria-labelledby="category-dialog-title">
+    <form method="dialog" class="dialog__form" data-category-form>
+      <h2 class="sr-only" id="category-dialog-title">Category</h2>
+      <input type="hidden" name="id">
+      <input class="dialog__title" name="name" required autocomplete="off" aria-label="Name">
+      <div class="field-row">
+        <label class="field"><span>Counts as</span>
+          <select name="kind"><option value="expense">Spending</option><option value="income">Income</option><option value="ignore">Neither (a transfer)</option></select>
+        </label>
+        <label class="field"><span>Budget per month</span><input name="budget" inputmode="decimal" autocomplete="off" placeholder="None"></label>
+      </div>
+      <p class="meta">Give it the name of another category to merge the two.</p>
+      <div class="dialog__actions">
+        <span class="spacer"></span>
+        <button type="button" class="btn" data-dialog-close>Cancel</button>
+        <button type="submit" class="btn btn--primary">Save</button>
+      </div>
+    </form>
+  </dialog>

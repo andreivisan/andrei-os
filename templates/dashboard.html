@@ -75,6 +75,7 @@
         {% endfor %}
       </select>
     </section>
+    {% if let Some((amount, month)) = spending %}<a class="card card--link" href="/expenses"><svg class="i"><use href="#i-expenses"/></svg>{{ amount }}<span class="meta">spent {{ month }}</span></a>{% endif %}
     <a class="card card--link" href="/wiki"><svg class="i"><use href="#i-wiki"/></svg>Wiki<span class="meta">{{ article_count }} articles</span></a>
   </div>
 </div>

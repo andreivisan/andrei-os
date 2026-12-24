@@ -3,7 +3,9 @@
 
 mod api;
 mod assistant;
+mod boards;
 mod error;
+mod expenses;
 mod pages;
 pub mod queries;
 
@@ -13,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
-use axum::extract::Request;
+use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -101,6 +103,9 @@ impl AppState {
 const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; \
                    object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+/// For spreadsheets, which arrive as base64 inside JSON.
+const MAX_UPLOAD: usize = 32 * 1024 * 1024;
+
 pub fn router(state: AppState) -> Router {
     let media = ServeDir::new(state.cfg.media_dir());
     // Poster addresses carry a version (`?v=`), so they never go stale.
@@ -116,7 +121,9 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(pages::dashboard))
         .route("/projects", get(pages::projects_index))
-        .route("/projects/{slug}", get(pages::project))
+        .route("/projects/{slug}", get(boards::project))
+        .route("/expenses", get(expenses::page))
+        .route("/expenses/example.csv", get(expenses::example))
         .route("/tasks", get(pages::tasks_page))
         .route("/area/{area}", get(pages::area))
         .route("/wiki", get(pages::wiki_home))
@@ -129,13 +136,61 @@ pub fn router(state: AppState) -> Router {
         .route("/library/{id}", get(pages::library_item))
         .route("/sync", get(pages::sync_log))
         .route("/static/styles.css", get(pages::styles))
-        .route("/static/app.js", get(pages::script))
+        .route("/static/{script}", get(pages::script))
         .route("/favicon.svg", get(pages::favicon))
         // ---- API
         .route("/api/tasks", post(api::create_task))
         .route(
             "/api/tasks/{id}",
-            patch(api::update_task).delete(api::delete_task),
+            get(boards::card)
+                .patch(api::update_task)
+                .delete(api::delete_task),
+        )
+        .route("/api/tasks/{id}/copy", post(boards::copy))
+        .route("/api/tasks/{id}/checklist", post(boards::add_check))
+        .route("/api/tasks/{id}/comments", post(boards::add_comment))
+        .route(
+            "/api/checklist/{id}",
+            patch(boards::update_check).delete(boards::delete_check),
+        )
+        .route("/api/comments/{id}", delete(boards::delete_comment))
+        .route("/api/projects/{id}/columns", post(boards::add_column))
+        .route(
+            "/api/columns/{id}",
+            patch(boards::update_column).delete(boards::delete_column),
+        )
+        .route("/api/columns/{id}/archive", post(boards::archive_cards))
+        .route("/api/projects/{id}/labels", post(boards::add_label))
+        .route(
+            "/api/labels/{id}",
+            patch(boards::update_label).delete(boards::delete_label),
+        )
+        .route("/api/projects/{id}/sprints", post(boards::add_sprint))
+        .route(
+            "/api/sprints/{id}",
+            patch(boards::update_sprint).delete(boards::delete_sprint),
+        )
+        .route("/api/sprints/{id}/close", post(boards::close_sprint))
+        .route("/api/expenses", post(expenses::create))
+        .route(
+            "/api/expenses/{id}",
+            patch(expenses::recategorise).delete(expenses::delete),
+        )
+        .route(
+            "/api/expenses/preview",
+            post(expenses::preview).layer(DefaultBodyLimit::max(MAX_UPLOAD)),
+        )
+        .route(
+            "/api/expenses/import",
+            post(expenses::import).layer(DefaultBodyLimit::max(MAX_UPLOAD)),
+        )
+        .route(
+            "/api/expenses/imports/{id}",
+            delete(expenses::remove_import),
+        )
+        .route(
+            "/api/expenses/categories/{id}",
+            patch(expenses::update_category),
         )
         .route("/api/tasks/{id}/restore", post(api::restore_task))
         .route("/api/notes", post(api::create_note))

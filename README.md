@@ -42,8 +42,11 @@ Notes outside the `AndreiOS` folder are ignored (change with `ANDREIOS_NOTES_ROO
   drop), the Tasks table with filters, area pages. Edits made in the app stick
   until you edit the same item at the source. Completing a task that came from
   Reminders also completes it in Reminders (the only thing ever written back).
-- **Projects**: Kanban, the project's own notes, and related notes from
-  Learning / Resources / Admin (linked, mentioning the project, or pinned).
+- **Projects**: a Kanban board with a backlog, sprints and progress charts, the
+  project's own notes, and related notes from Learning / Resources / Admin
+  (linked, mentioning the project, or pinned). See below.
+- **Expenses**: upload an Excel or CSV file and see what each category costs per
+  month, what is above your usual, and where you can save. See below.
 - **Wiki**: Wikipedia-style articles with contents box, infobox, "what links
   here", categories, wanted pages, full-text search (`/`). Links come from
   `[[Wiki links]]` and automatically from mentions of other articles' titles.
@@ -60,7 +63,51 @@ Notes outside the `AndreiOS` folder are ignored (change with `ANDREIOS_NOTES_ROO
 - **Notes written here**: "New note" in the wiki, or ask the assistant. They are
   Markdown files owned by AndreiOS (`app-notes/`); Apple Notes is never written to.
 
-Keyboard: `⌘K` or `/` search and commands, `⌘J` assistant, `N` new task.
+Keyboard: `⌘K` or `/` search and commands, `⌘J` assistant, `N` new task. On a
+board: arrows walk between cards, `Shift` + arrows carry the card, `Enter` opens it.
+
+## Boards
+
+A board belongs to a top-level project; its sub-projects are on it too.
+
+- **Columns**: add, rename, reorder (drag the title), limit. Each one stands for
+  to do, doing or done, and that is what the rest of the app and Reminders see.
+  So a "Review" column can mean doing, and dropping a card on any column that
+  means done completes it, in Reminders too. A column that holds cards cannot
+  change its meaning, because that would complete or reopen all of them.
+- **Cards**: labels, checklist, comments, due date, points, "blocked by", a history
+  of moves, copy, archive. Changes save themselves.
+- **Backlog**: drag cards into sprints, type points, start and finish sprints.
+  What is unfinished goes to the next sprint or back to the backlog.
+- **Progress**: burndown, cards finished per week, points per sprint, and the time
+  from started to done.
+
+## Expenses
+
+Drop a file on the page (xlsx, xls, xlsb, ods, csv). Three layouts are understood,
+with headings in English, Romanian or German:
+
+- one payment per row: date, amount, category, and best also a description;
+- categories down the side, months across the top;
+- days or months down the side, categories across the top.
+
+One sheet per month works too, and `1.234,56`, `1,234.56`, `1'234.50`, separate
+debit and credit columns, and minus signs are recognised. You see what was
+understood, and can correct the columns, before anything is saved. The file
+itself is not kept.
+
+- **Uploading again** adds only what is new, also when the payments come in another
+  file. For a newer version of the same file you can have what is gone removed.
+- **Categories** come from the file. In the app you can rename or merge them, give
+  them a monthly budget, or count them as income or as a transfer. Later uploads
+  keep to that.
+- **Usual** is the average of up to six months before. A month that is still
+  running is compared up to the same day.
+- **Where you can save** lists categories well above usual or over budget,
+  subscriptions that got more expensive, many small payments to one place,
+  the same amount charged twice, and bank fees. It is arithmetic on your own
+  payments, not a model's opinion.
+- Amounts in different currencies are kept apart, never converted.
 
 ## Assistant
 
@@ -76,8 +123,11 @@ Until you pick one, it uses the biggest model with tool calling that takes at
 most 60% of the memory. Small models (3-4 GB) are fine for questions, but make
 mistakes when changing things.
 
-It can search and read notes, list, add, change and delete tasks, read the
-calendar, write its own notes, and add or rate library titles. Every change is
+Drag the line on the panel's left edge to make it wider; double-click resets it.
+
+It can search and read notes, list, add, change and delete tasks, move cards on
+a board, read the calendar and your expenses, write its own notes, and add or
+rate library titles. Every change is
 listed in the chat with an **Undo**. Completing a Reminders task still completes
 it in Reminders. Conversations stay in `chat.db`.
 
@@ -164,7 +214,9 @@ src/apple/        readers for Apple's stores (read-only) + Reminders write-back
   notes/          protobuf body → Markdown, native tables (CRDT), transcripts
 src/sync/         sync engine: notes → Markdown files + index, reminders → tasks,
                   calendar → events, library metadata, whisper transcription
-src/service/      changes to tasks, notes and library, shared by the API and the assistant
+src/service/      changes to tasks, boards, notes, library and expenses, shared by
+                  the API and the assistant
+src/expenses/     spreadsheets → payments (table, detect), and the monthly report
 src/assistant/    model servers, tools, the conversation loop, chat history
 src/render.rs     Markdown → HTML (wiki links, auto-links, TOC, audio players)
 src/web/          Axum routes, pages (Askama templates), JSON API

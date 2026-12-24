@@ -1,72 +1,203 @@
 {% extends "base.html" %}
-{% block main_class %}content--wide{% endblock %}
-{% block content %}
-<header class="page-head page-head--stack">
-  {% if let Some(par) = parent %}<a class="meta" href="/projects/{{ par.slug }}">{{ par.name }}</a>{% endif %}
-  <h1 class="title">{{ project.name }}</h1>
-  {% if let Some(d) = project.description %}<p class="lede">{{ d }}</p>{% endif %}
-  {% if !children.is_empty() %}
-  <p class="meta">Includes {% for c in children %}<a href="/projects/{{ c.slug }}">{{ c.name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}</p>
-  {% endif %}
+{% block main_class %}{% if view == "board" %}content--board{% else %}content--project{% endif %}{% endblock %}
+{% block sheet %}
+<header class="sky-head" data-project="{{ project.id }}">
+  <div class="sky-head__text">
+    <h1>{{ project.name }}</h1>
+    <p>
+      {% if let Some(par) = parent %}In <a href="/projects/{{ par.slug }}">{{ par.name }}</a>{% endif %}
+      {% if let Some(d) = project.description %}{{ d }}{% endif %}
+      {% if !children.is_empty() %}Includes {% for c in children %}<a href="/projects/{{ c.slug }}">{{ c.name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}{% endif %}
+    </p>
+  </div>
+  <nav class="segmented segmented--glass" aria-label="Project views">
+    <a href="/projects/{{ project.slug }}" {% if view == "board" %}aria-current="page"{% endif %}>Board</a>
+    <a href="/projects/{{ project.slug }}?view=backlog" {% if view == "backlog" %}aria-current="page"{% endif %}>Backlog</a>
+    <a href="/projects/{{ project.slug }}?view=progress" {% if view == "progress" %}aria-current="page"{% endif %}>Progress</a>
+    <a href="/projects/{{ project.slug }}?view=notes" {% if view == "notes" %}aria-current="page"{% endif %}>Notes</a>
+  </nav>
 </header>
 
-<section class="board" data-board aria-label="Tasks">
+{% if view == "board" %}
+<div class="board-tools">
+  <input type="search" class="glass-field" placeholder="Filter cards" aria-label="Filter cards" autocomplete="off" data-card-filter>
+  {% for l in labels %}<button type="button" class="lab-toggle c-{{ l.color }}" data-label-filter="{{ l.id }}" aria-pressed="false">{{ l.name }}</button>{% endfor %}
+  {% if !open_sprints.is_empty() %}
+  <form action="/projects/{{ project.slug }}" data-filters>
+    <select name="sprint" class="glass-field" aria-label="Sprint">
+      <option value="">All cards</option>
+      {% for s in open_sprints %}<option value="{{ s.id }}" {% if sprint == s.id.to_string() %}selected{% endif %}>{{ s.name }}</option>{% endfor %}
+      <option value="none" {% if sprint == "none" %}selected{% endif %}>Not in a sprint</option>
+    </select>
+  </form>
+  {% endif %}
+  {% if let Some(s) = active %}
+  <a class="sprint-strip" href="/projects/{{ project.slug }}?view=progress">
+    <span><b>{{ s.sprint.name }}</b> · {{ s.when }}</span>
+    <span class="meter" role="img" aria-label="{{ s.percent }}% done"><span style="width:{{ s.percent }}%"></span></span>
+    <span>{{ s.done }} of {{ s.cards.len() }} done</span>
+  </a>
+  {% endif %}
+</div>
+<div class="board" data-board data-keep-scroll>
   {% for col in columns %}
-  <div class="column column--{{ col.key }}" data-column="{{ col.key }}">
-    <h2 class="label">{{ col.label }}<span class="count" data-count>{{ col.tasks.len() }}</span></h2>
-    <div class="column__cards" data-dropzone>
-      {% for t in col.tasks %}
-      <article class="task-card" draggable="true" tabindex="0"
-         data-task-id="{{ t.id }}" data-position="{{ t.position }}" data-title="{{ t.title }}" data-notes="{{ t.notes }}"
-         data-status="{{ t.status }}" data-project="{% if let Some(p) = t.project_id %}{{ p }}{% endif %}"
-         data-area="{% if let Some(a) = t.area %}{{ a }}{% endif %}" data-due="{% if let Some(d) = t.due_date %}{{ d }}{% endif %}"
-         data-time="{% if let Some(d) = t.due_time %}{{ d }}{% endif %}" data-source="{{ t.source_label }}{% if let Some(l) = t.list %} · {{ l }}{% endif %}">
-        <span>{{ t.title }}</span>
-        <span class="meta">
-          {% if let Some(pn) = t.project_name %}{% if t.project_id != this_project %}{{ pn }} · {% endif %}{% endif %}{{ t.source_label }}{% if !t.due_label.is_empty() %} · <span class="{% if t.overdue %}is-overdue{% endif %}">{{ t.due_label }}</span>{% endif %}{% if t.pending_writeback %} · syncing{% endif %}
-        </span>
-      </article>
-      {% endfor %}
+  <section class="column column--{{ col.status }}" data-drop="column_id" data-value="{{ col.id }}" data-column="{{ col.id }}" data-name="{{ col.name }}" data-status="{{ col.status }}" data-limit="{% if let Some(l) = col.limit %}{{ l }}{% endif %}" aria-label="{{ col.name }}">
+    <header class="column__head" draggable="true" data-column-head>
+      <h2 class="label">{{ col.name }}<span class="count {% if col.over() %}is-overdue{% endif %}" data-count {% if col.over() %}title="Over the limit: finish something first"{% endif %}>{{ col.cards.len() }}{% if let Some(l) = col.limit %} / {{ l }}{% endif %}</span></h2>
+      {% if !col.points.is_empty() %}<span class="meta">{{ col.points }} pt</span>{% endif %}
+      <button type="button" class="ghost" data-column-edit aria-label="Edit column {{ col.name }}"><svg class="i"><use href="#i-more"/></svg></button>
+    </header>
+    <div class="column__cards" data-dropzone data-keep-scroll>
+      {% for t in col.cards %}{% include "card.html" %}{% endfor %}
     </div>
-    {% if col.key == "todo" %}
     <form class="add-row" data-add-task>
-      <input name="title" placeholder="Add a task" autocomplete="off" aria-label="New task in {{ project.name }}" data-focus-key="add">
+      <input name="title" placeholder="Add a card" autocomplete="off" aria-label="New card in {{ col.name }}" data-focus-key="add-{{ col.id }}">
+      <input type="hidden" name="project_id" value="{{ project.id }}">
+      <input type="hidden" name="column_id" value="{{ col.id }}">
+      {% if !sprint.is_empty() && sprint != "none" %}<input type="hidden" name="sprint_id" value="{{ sprint }}">{% endif %}
+    </form>
+  </section>
+  {% endfor %}
+  <form class="add-column" data-add-column="{{ project.id }}">
+    <input name="name" class="glass-field" placeholder="Add a column" autocomplete="off" aria-label="New column" data-focus-key="add-column">
+  </form>
+</div>
+
+{% else if view == "backlog" %}
+<div class="stack-cards">
+  {% for s in sprints %}
+  <section class="card plan" data-drop="sprint_id" data-value="{{ s.sprint.id }}" data-sprint="{{ s.sprint.id }}" data-name="{{ s.sprint.name }}" data-goal="{{ s.sprint.goal }}" data-from="{{ s.sprint.starts_on }}" data-to="{{ s.sprint.ends_on }}" data-left="{{ s.cards.len() - s.done }}">
+    <header class="section__head">
+      <div>
+        <h2 class="label">{{ s.sprint.name }}{% if s.active %}<span class="tag">Now</span>{% endif %}</h2>
+        <p class="meta">{{ s.dates }} · {{ s.when }} · {{ s.done }} of {{ s.cards.len() }} done{% if !s.points.is_empty() %} · {{ s.points }} points{% endif %}</p>
+        {% if !s.sprint.goal.is_empty() %}<p class="muted">{{ s.sprint.goal }}</p>{% endif %}
+      </div>
+      <span class="btn-row">
+        <button type="button" class="btn btn--small" data-sprint-edit>Edit</button>
+        {% if s.active %}<button type="button" class="btn btn--small" data-sprint-close>Finish</button>{% endif %}
+      </span>
+    </header>
+    <div class="list plan__list" data-dropzone data-empty="Drag cards here to plan this sprint.">
+      {% for t in s.cards %}{% include "plan_row.html" %}{% endfor %}
+    </div>
+  </section>
+  {% endfor %}
+  <section class="card plan" data-drop="sprint_id" data-value="">
+    <header class="section__head">
+      <h2 class="label">Backlog<span class="count">{{ backlog.len() }}</span></h2>
+      <button type="button" class="btn btn--small" data-sprint-new="{{ sprints.len() + closed.len() + 1 }}">New sprint</button>
+    </header>
+    <div class="list plan__list" data-dropzone data-empty="Everything is planned.">
+      {% for t in backlog %}{% include "plan_row.html" %}{% endfor %}
+    </div>
+    <form class="add-row" data-add-task>
+      <input name="title" placeholder="Add a card" autocomplete="off" aria-label="New card in the backlog" data-focus-key="add">
       <input type="hidden" name="project_id" value="{{ project.id }}">
     </form>
+  </section>
+  {% if !closed.is_empty() %}
+  <details class="card fold">
+    <summary class="label">Finished sprints<span class="count">{{ closed.len() }}</span></summary>
+    <div class="list">
+      {% for s in closed %}<div class="row"><span class="row__text">{{ s.name }}{% if !s.goal.is_empty() %}<span class="meta"> · {{ s.goal }}</span>{% endif %}</span><span class="meta">{{ s.starts_on }} – {{ s.ends_on }}</span></div>{% endfor %}
+    </div>
+  </details>
+  {% endif %}
+  {% if !archived.is_empty() %}
+  <details class="card fold">
+    <summary class="label">Archived cards<span class="count">{{ archived.len() }}</span></summary>
+    <div class="list">
+      {% for t in archived %}<div class="row" data-task-id="{{ t.id }}"><button type="button" class="row__text" data-task-open>{{ t.title }}</button><button type="button" class="btn btn--small" data-task-unarchive>Restore</button></div>{% endfor %}
+    </div>
+  </details>
+  {% endif %}
+</div>
+
+{% else if view == "progress" %}
+{% if let Some(p) = progress %}
+<div class="tiles">
+  <div class="tile-num"><span class="meta">Open cards</span><b>{{ p.open }}</b><span class="meta">{% if p.blocked.is_empty() %}none blocked{% else %}<span class="is-overdue">{{ p.blocked.len() }} blocked</span>{% endif %}</span></div>
+  <div class="tile-num"><span class="meta">Finished in the last 7 days</span><b>{{ p.finished }}</b><span class="meta">{{ p.finished_before }} in the 7 before</span></div>
+  <div class="tile-num"><span class="meta">From started to done</span><b>{{ p.cycle.as_deref().unwrap_or("–") }}</b><span class="meta">median, last 90 days</span></div>
+</div>
+<div class="charts">
+  {% if let Some(b) = p.burndown %}
+  <figure class="card chart chart--wide">
+    <figcaption><h2 class="label">Burndown<span class="count">{{ b.title }}, {{ b.unit }} left</span></h2>
+      <span class="legend"><span class="key key--line">Left</span><span class="key key--dash">Even pace</span></span></figcaption>
+    <div class="plot">
+      {% for (y, l) in b.ticks %}<span class="tick" style="top:{{ y }}%">{{ l }}</span>{% endfor %}
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        <polygon class="burn-area" points="{{ b.area }}"/><polyline class="burn-ideal" points="{{ b.ideal }}"/><polyline class="burn-line" points="{{ b.actual }}"/>
+      </svg>
+      {% if let Some((x, y, v)) = b.dot %}<span class="burn-dot" style="left:{{ x|fmt("{:.2}") }}%;top:{{ y|fmt("{:.2}") }}%"></span>{% endif %}
+      <div class="marks">
+        {% for d in b.days %}<div class="mark" tabindex="0"><span class="tip"><b>{{ d.label }}</b>{% if let Some(l) = d.left %}<span>{{ l }} left</span>{% endif %}<span>{{ d.ideal }} at an even pace</span></span></div>{% endfor %}
+      </div>
+    </div>
+    <div class="axis" aria-hidden="true">{% for d in b.days %}<span>{% if d.tick %}{{ d.label }}{% endif %}</span>{% endfor %}</div>
+  </figure>
+  {% endif %}
+  <figure class="card chart">
+    <figcaption><h2 class="label">Cards finished per week</h2></figcaption>
+    <div class="plot plot--bars"><span class="tick" style="top:0">{{ p.weeks_max }}</span><span class="tick" style="top:100%">0</span>
+      <div class="marks">{% for b in p.weeks %}<div class="mark" tabindex="0"><span class="bar1" style="height:{{ b.height|fmt("{:.1}") }}%"></span><span class="tip"><b>Week of {{ b.label }}</b><span>{{ b.value }} finished</span></span></div>{% endfor %}</div>
+    </div>
+    <div class="axis" aria-hidden="true">{% for b in p.weeks %}<span>{{ b.label }}</span>{% endfor %}</div>
+  </figure>
+  <figure class="card chart">
+    <figcaption><h2 class="label">Done per sprint<span class="count">points, or cards without them</span></h2></figcaption>
+    {% if p.velocity.is_empty() %}
+    <p class="empty">Finish a sprint to see how much you usually get done. Plan one in the <a class="link" href="/projects/{{ project.slug }}?view=backlog">backlog</a>.</p>
+    {% else %}
+    <div class="plot plot--bars"><span class="tick" style="top:0">{{ p.velocity_max }}</span><span class="tick" style="top:100%">0</span>
+      <div class="marks">{% for b in p.velocity %}<div class="mark" tabindex="0"><span class="bar1" style="height:{{ b.height|fmt("{:.1}") }}%"></span><span class="tip"><b>{{ b.label }}</b><span>{{ b.value }} done</span></span></div>{% endfor %}</div>
+    </div>
+    <div class="axis" aria-hidden="true">{% for b in p.velocity %}<span>{{ b.label }}</span>{% endfor %}</div>
+    {% endif %}
+  </figure>
+</div>
+{% if !p.blocked.is_empty() %}
+<section class="card">
+  <h2 class="label">Blocked</h2>
+  <div class="list">{% for t in p.blocked %}<div class="row" data-task-id="{{ t.id }}"><button type="button" class="row__text" data-task-open>{{ t.title }}</button><span class="meta is-overdue">{{ t.blocked.as_deref().unwrap_or("") }}</span></div>{% endfor %}</div>
+</section>
+{% endif %}
+{% endif %}
+
+{% else %}
+<section class="sheet">
+  <div class="section">
+    <h2 class="label">Notes</h2>
+    {% if own_notes.is_empty() %}
+    <p class="empty">No notes in this project's folder yet.</p>
+    {% else %}
+    <div class="notes">
+      {% for n in own_notes %}
+      <a class="note" href="/wiki/{{ n.slug }}"><span class="note__title">{{ n.title }}</span>{% if !n.lead.is_empty() %}<span class="note__lead">{{ n.lead }}</span>{% endif %}<span class="meta">{{ n.modified }}</span></a>
+      {% endfor %}
+    </div>
     {% endif %}
   </div>
-  {% endfor %}
-</section>
-
-<section class="section">
-  <h2 class="label">Notes</h2>
-  {% if own_notes.is_empty() %}
-  <p class="empty">No notes in this project's folder yet.</p>
-  {% else %}
-  <div class="notes">
-    {% for n in own_notes %}
-    <a class="note" href="/wiki/{{ n.slug }}"><span class="note__title">{{ n.title }}</span>{% if !n.lead.is_empty() %}<span class="note__lead">{{ n.lead }}</span>{% endif %}<span class="meta">{{ n.modified }}</span></a>
-    {% endfor %}
-  </div>
-  {% endif %}
-</section>
-
-<section class="section">
-  <div class="section__head">
-    <h2 class="label">Related</h2>
-    <button type="button" class="btn btn--small" data-pin-note="{{ project.id }}">Link a note</button>
-  </div>
-  {% if related.is_empty() %}
-  <p class="empty">Notes from Learning, Resources and Admin appear here when they link to this project, mention “{{ project.name }}”, or when you link them.</p>
-  {% else %}
-  <div class="notes">
-    {% for n in related %}
-    <div class="note">
-      <a href="/wiki/{{ n.slug }}" class="note__title">{{ n.title }}</a>
-      <span class="meta">{{ n.folder }}{% if n.pinned %} · <button type="button" class="link-btn" data-unpin="{{ n.id }}" data-project="{{ project.id }}">Unlink</button>{% endif %}</span>
+  <div class="section">
+    <div class="section__head">
+      <h2 class="label">Related</h2>
+      <button type="button" class="btn btn--small" data-pin-note="{{ project.id }}">Link a note</button>
     </div>
-    {% endfor %}
+    {% if related.is_empty() %}
+    <p class="empty">Notes from Learning, Resources and Admin appear here when they link to this project, mention “{{ project.name }}”, or when you link them.</p>
+    {% else %}
+    <div class="notes">
+      {% for n in related %}
+      <div class="note">
+        <a href="/wiki/{{ n.slug }}" class="note__title">{{ n.title }}</a>
+        <span class="meta">{{ n.folder }}{% if n.pinned %} · <button type="button" class="link-btn" data-unpin="{{ n.id }}" data-project="{{ project.id }}">Unlink</button>{% endif %}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
   </div>
-  {% endif %}
 </section>
+{% endif %}
 {% endblock %}

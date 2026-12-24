@@ -47,19 +47,11 @@ pub enum Outcome {
     Skipped,
 }
 
-/// Next position at the end of a Kanban column.
-pub async fn next_position(
-    conn: &mut SqliteConnection,
-    project_id: Option<i64>,
-    status: &str,
-) -> anyhow::Result<f64> {
-    let max: Option<f64> = sqlx::query_scalar(
-        "SELECT max(position) FROM tasks WHERE project_id IS ? AND status = ? AND deleted_at IS NULL",
-    )
-    .bind(project_id)
-    .bind(status)
-    .fetch_one(&mut *conn)
-    .await?;
+/// A position after every other task, so at the end of whatever list it is in.
+pub async fn next_position(conn: &mut SqliteConnection) -> anyhow::Result<f64> {
+    let max: Option<f64> = sqlx::query_scalar("SELECT max(position) FROM tasks")
+        .fetch_one(&mut *conn)
+        .await?;
     Ok(max.unwrap_or(0.0) + 1.0)
 }
 
@@ -84,7 +76,7 @@ pub async fn upsert(
             return Ok(Outcome::Skipped);
         }
         let status = if t.done { "done" } else { "todo" };
-        let pos = next_position(conn, t.project_id, status).await?;
+        let pos = next_position(conn).await?;
         sqlx::query(
             "INSERT INTO tasks (title, notes, status, position, project_id, area, due_date, due_time,
                                 source, source_id, source_list, source_note_id, source_hash, source_done, completed_at)
@@ -148,7 +140,7 @@ pub async fn upsert(
         }
         .to_string();
         if new_status != status {
-            let pos = next_position(conn, t.project_id, &new_status).await?;
+            let pos = next_position(conn).await?;
             sqlx::query(
                 "UPDATE tasks SET status=?, position=?, completed_at=?, updated_at=? WHERE id=?",
             )

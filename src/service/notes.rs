@@ -90,7 +90,7 @@ pub async fn create(
     markdown: &str,
 ) -> anyhow::Result<String> {
     check(title, markdown)?;
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::write(pool).await?;
     if let Some(slug) = title_owner(&mut tx, title, None).await? {
         return Err(invalid(format!(
             "a note with this title already exists (slug: {slug})"
@@ -171,7 +171,7 @@ pub async fn update(
     let mut n = get(cfg, pool, slug).await?;
     n.title = title.trim().to_string();
     n.markdown = markdown.to_string();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::write(pool).await?;
     if title_owner(&mut tx, &n.title, Some(slug)).await?.is_some() {
         return Err(invalid("another note already has this title"));
     }
@@ -193,7 +193,7 @@ pub async fn update(
 
 pub async fn delete(cfg: &Config, pool: &SqlitePool, slug: &str) -> anyhow::Result<()> {
     get(cfg, pool, slug).await?; // refuses Apple notes
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::write(pool).await?;
     sqlx::query("DELETE FROM notes WHERE slug = ? AND apple_id IS NULL")
         .bind(slug)
         .execute(&mut *tx)

@@ -4,6 +4,7 @@ pub mod apple;
 pub mod assistant;
 pub mod config;
 pub mod db;
+pub mod expenses;
 pub mod model;
 pub mod render;
 pub mod service;
