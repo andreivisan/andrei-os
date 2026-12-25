@@ -39,7 +39,8 @@ Notes outside the `AndreiOS` folder are ignored (change with `ANDREIOS_NOTES_ROO
   Reminders list for today, or in progress), today's appointments, current
   learning focus, link to the wiki.
 - **Tasks**: one table, many views — dashboard, per-project Kanban (drag and
-  drop), the Tasks table with filters, area pages. Edits made in the app stick
+  drop), the Tasks table with filters (a project includes its sub-projects),
+  area pages. Edits made in the app stick
   until you edit the same item at the source. Completing a task that came from
   Reminders also completes it in Reminders (the only thing ever written back).
 - **Projects**: a Kanban board with a backlog, sprints and progress charts, the

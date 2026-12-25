@@ -12,7 +12,7 @@ use sqlx::Row;
 use super::AppState;
 use super::error::{PageError, not_found};
 use super::queries::{
-    self, EventView, NoteCard, ProjectView, TaskFilter, TaskView, setting, tasks,
+    self, EventView, NoteCard, ProjectView, TaskFilter, TaskView, project_family, setting, tasks,
 };
 use crate::model::{AREAS, STATUSES, area_label};
 use crate::render::{MediaInfo, RenderCtx, TocEntry, render};
@@ -382,10 +382,11 @@ pub async fn tasks_page(State(st): State<AppState>, Query(q): Query<TasksQ>) -> 
     let view = q.view.clone().unwrap_or_else(|| "all".into());
     let nonempty = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
     let project = nonempty(&q.project);
+    // With its sub-projects, as on the board.
     let project_ids = project
         .as_ref()
         .and_then(|slug| lay.projects.iter().find(|p| p.slug == *slug))
-        .map(|p| vec![p.id]);
+        .map(|p| project_family(&lay.projects, p.id));
     let status = nonempty(&q.status);
     let f = TaskFilter {
         project_ids: if project.is_some() {
@@ -1371,5 +1372,53 @@ mod tests {
             }
         }
         assert!(seen.len() > 100);
+    }
+
+    #[tokio::test]
+    async fn filtering_tasks_by_project_includes_its_sub_projects() {
+        let (_dir, st) = AppState::for_tests().await;
+        for (id, name, parent, folder) in [
+            (1, "hud", None, "Projects/hud"),
+            (2, "agents", Some(1), "Projects/hud/agents"),
+            (3, "voice", Some(2), "Projects/hud/agents/voice"),
+            (4, "tube", None, "Projects/tube"),
+        ] {
+            sqlx::query("INSERT INTO projects (id, slug, name, parent_id, folder_path, tag_key) VALUES (?1,?2,?2,?3,?4,?2)")
+                .bind(id)
+                .bind(name)
+                .bind(parent)
+                .bind(folder)
+                .execute(&st.pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO tasks (title, project_id, source) VALUES (?,?,'app')")
+                .bind(format!("card of {name}"))
+                .bind(id)
+                .execute(&st.pool)
+                .await
+                .unwrap();
+        }
+        let shown = async |slug: &str| {
+            let q = TasksQ {
+                project: Some(slug.into()),
+                ..Default::default()
+            };
+            let Ok(page) = tasks_page(State(st.clone()), Query(q)).await else {
+                panic!("no page for {slug:?}");
+            };
+            let body = axum::body::to_bytes(page.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            ["hud", "agents", "voice", "tube"]
+                .into_iter()
+                .filter(|n| body.contains(&format!("card of {n}")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown("hud").await, ["hud", "agents", "voice"]);
+        assert_eq!(shown("agents").await, ["agents", "voice"]);
+        assert_eq!(shown("tube").await, ["tube"]);
+        assert_eq!(shown("").await, ["hud", "agents", "voice", "tube"]);
+        assert!(shown("gone").await.is_empty());
     }
 }
