@@ -4,27 +4,39 @@
 //! leniently and every refusal says what to do instead. Each change comes with
 //! the step that reverts it, which is what the Undo button runs.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use chrono::{Datelike, NaiveDate, Utc};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
+use sqlx::sqlite::SqliteRow;
+use tokio::io::AsyncReadExt;
 
+use super::notes as reading;
 use super::provider::ToolCall;
 use crate::expenses::{Month, report};
 use crate::model::{AREAS, area_label};
-use crate::service::{self, boards, library::ItemPatch, notes, tasks::NewTask, tasks::TaskPatch};
+use crate::service::{
+    self, boards, files, focus, library::ItemPatch, notes, tasks::NewTask, tasks::TaskPatch,
+};
 use crate::sync::notes::read_markdown;
 use crate::text::match_key;
 use crate::time::{today, weekday_name};
 use crate::web::AppState;
 use crate::web::queries::{self, TaskFilter, TaskView};
 
-/// Longest note text handed to the model at once.
-const MAX_NOTE_CHARS: usize = 16_000;
+/// Pictures shown to the model at once, and how big. Each takes about as much
+/// room as a page of text.
+const PICTURES: usize = 8;
+const PICTURE_SIDE: u32 = 1280;
+/// How much of a text file on a card is read.
+const MAX_FILE_CHARS: usize = 12_000;
 
-pub static SPECS: LazyLock<Value> = LazyLock::new(|| {
+static SPECS: LazyLock<Value> = LazyLock::new(|| {
     let tool = |name: &str, description: &str, properties: Value, required: Value| {
         json!({ "type": "function", "function": { "name": name, "description": description,
             "parameters": { "type": "object", "properties": properties, "required": required } } })
@@ -35,26 +47,45 @@ pub static SPECS: LazyLock<Value> = LazyLock::new(|| {
     json!([
         tool(
             "search_notes",
-            "Full-text search over all notes. Use short keywords, not a sentence.",
+            "Full-text search over all notes, including what is said in their recordings. Use short keywords, not a sentence.",
             json!({ "query": s("keywords") }),
             json!(["query"])
         ),
         tool(
             "read_note",
-            "Read one whole note.",
-            json!({ "note": s("slug or exact title") }),
+            "Read a note, with the transcripts of its recordings. A long one comes in parts.",
+            json!({
+                "note": s("slug or exact title"),
+                "part": { "type": "integer", "description": "of a long note: which part" },
+                "about": s("of a long note: keywords, to get the part that says most about them"),
+            }),
             json!(["note"])
+        ),
+        tool(
+            "look_at_pictures",
+            "See the pictures in a note or on a task, also the first page of a PDF.",
+            json!({
+                "note": s("slug or exact title"),
+                "task": { "type": "integer", "description": "or the id of a task" },
+            }),
+            json!([])
         ),
         tool(
             "list_tasks",
             "List tasks with their ids.",
             json!({
-                "view": choice("open = everything not done, with future due dates (coming up, this week); today = only due today, overdue or in progress",
-                    json!(["today", "open", "inbox", "done"])),
+                "view": choice("open = everything not done, with future due dates (coming up, this week); today = only due today, overdue or in progress; archived = put away from the boards",
+                    json!(["today", "open", "inbox", "done", "archived"])),
                 "belongs_to": s("only this project or area"),
                 "query": s("only tasks containing this text"),
             }),
             json!(["view"])
+        ),
+        tool(
+            "read_task",
+            "Everything about one task: its checklist, comments, history, files and time spent.",
+            json!({ "id": { "type": "integer", "description": "from list_tasks" } }),
+            json!(["id"])
         ),
         tool(
             "create_task",
@@ -101,6 +132,12 @@ pub static SPECS: LazyLock<Value> = LazyLock::new(|| {
             json!(["project"])
         ),
         tool(
+            "read_focus",
+            "The focus timer (pomodoros): what is running now, and time spent per day and per task.",
+            json!({ "from": s("first day, YYYY-MM-DD; leave out for the last seven days"), "to": s("last day, YYYY-MM-DD") }),
+            json!([])
+        ),
+        tool(
             "read_expenses",
             "Spending of one month: total, income, every category with its usual level and budget, where money could be saved, and regular payments.",
             json!({ "month": s("YYYY-MM; leave out for the newest") }),
@@ -136,7 +173,7 @@ pub static SPECS: LazyLock<Value> = LazyLock::new(|| {
         ),
         tool(
             "list_library",
-            "Films, TV shows and books, with ids, scores and status.",
+            "Films, TV shows and books, with ids, scores and status. A search that finds only a few also tells what they are about and what Andrei thought of them.",
             json!({
                 "kind": choice("only this kind", json!(["film", "tv", "book"])),
                 "status": choice("only this status", json!(["want", "in_progress", "finished"])),
@@ -159,6 +196,15 @@ pub static SPECS: LazyLock<Value> = LazyLock::new(|| {
         ),
     ])
 });
+
+/// What this model can use. Without eyes, pictures are not offered.
+pub fn specs(vision: bool) -> Value {
+    let mut all = SPECS.clone();
+    if let Some(list) = all.as_array_mut().filter(|_| !vision) {
+        list.retain(|t| t["function"]["name"] != "look_at_pictures");
+    }
+    all
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -218,6 +264,8 @@ pub struct Outcome {
     pub label: String,
     pub href: Option<String>,
     pub undo: Option<Undo>,
+    /// JPEGs for the model to look at, as base64.
+    pub pictures: Vec<String>,
 }
 
 impl Outcome {
@@ -227,6 +275,7 @@ impl Outcome {
             label: label.into(),
             href: None,
             undo: None,
+            pictures: vec![],
         }
     }
     fn change(label: String, href: String, result: Value, undo: Undo) -> Self {
@@ -235,6 +284,7 @@ impl Outcome {
             label,
             href: Some(href),
             undo: Some(undo),
+            pictures: vec![],
         }
     }
 }
@@ -517,6 +567,55 @@ async fn one_task(st: &AppState, id: i64, day: NaiveDate) -> anyhow::Result<Task
         .ok_or_else(|| service::missing("task"))
 }
 
+/// A task, archived or not.
+async fn any_task(st: &AppState, id: i64, day: NaiveDate) -> anyhow::Result<(TaskView, bool)> {
+    for archived in [false, true] {
+        let f = TaskFilter {
+            id: Some(id),
+            include_done: true,
+            archived,
+            ..Default::default()
+        };
+        if let Some(t) = queries::tasks(&st.pool, &f, day).await?.pop() {
+            return Ok((t, archived));
+        }
+    }
+    Err(service::missing("task"))
+}
+
+async fn one_note(st: &AppState, want: &str) -> anyhow::Result<SqliteRow> {
+    // as it was written first: a title may well contain a slash
+    for name in [want, reading::plain_name(want)] {
+        let found = sqlx::query(
+            "SELECT id, apple_id, slug, title, folder_path, rel_path, modified_at FROM notes
+              WHERE slug = ?1 OR title_key = ?2 ORDER BY slug = ?1 DESC LIMIT 1",
+        )
+        .bind(name)
+        .bind(match_key(name))
+        .fetch_optional(&st.pool)
+        .await?;
+        if let Some(r) = found {
+            return Ok(r);
+        }
+    }
+    Err(service::missing("note"))
+}
+
+/// The beginning of a text file on a card, which can be as big as it likes.
+async fn start_of(path: &std::path::Path) -> Option<String> {
+    let mut bytes = vec![];
+    let file = tokio::fs::File::open(path).await.ok()?;
+    file.take(MAX_FILE_CHARS as u64)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if bytes.len() == MAX_FILE_CHARS {
+        text.push_str("… (the file goes on)");
+    }
+    Some(text)
+}
+
 async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outcome> {
     let pool = &st.pool;
     let day = today(st.cfg.tz);
@@ -542,46 +641,246 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
         }
 
         "read_note" => {
-            let want = a
-                .filled("note")
-                .or_else(|| a.filled("slug"))
-                .unwrap_or_default();
-            let r = sqlx::query(
-                "SELECT id, apple_id, slug, title, folder_path, rel_path, modified_at FROM notes
-                  WHERE slug = ?1 OR title_key = ?2 ORDER BY slug = ?1 DESC LIMIT 1",
-            )
-            .bind(&want)
-            .bind(match_key(&want))
-            .fetch_optional(pool)
-            .await?
-            .ok_or_else(|| service::missing("note"))?;
+            let want = a.filled("note").or_else(|| a.filled("slug"));
+            let r = one_note(st, &want.unwrap_or_default()).await?;
             let title: String = r.get("title");
             let slug: String = r.get("slug");
-            let mut text =
-                read_markdown(&st.cfg.content_dir().join(r.get::<String, _>("rel_path")));
-            let recordings: Vec<String> = sqlx::query_scalar(
-                "SELECT transcript FROM attachments WHERE note_id = ? AND transcript IS NOT NULL",
-            )
-            .bind(r.get::<i64, _>("id"))
-            .fetch_all(pool)
-            .await?;
-            for t in recordings {
-                text.push_str("\n\nTranscript of a recording in this note:\n");
-                text.push_str(&t);
+            let text = read_markdown(&st.cfg.content_dir().join(r.get::<String, _>("rel_path")));
+            let text =
+                reading::with_transcripts(text, &reading::recordings(pool, r.get("id")).await?);
+            let parts = reading::parts(&text);
+            let part = match (a.number("part"), a.filled("about")) {
+                (Some(n), _) if n >= 1.0 && n <= parts.len() as f64 => n as usize - 1,
+                (Some(_), _) => {
+                    return Err(service::invalid(format!(
+                        "this note has {} part(s)",
+                        parts.len()
+                    )));
+                }
+                (None, Some(about)) => reading::part_about(&parts, &about).unwrap_or(0),
+                (None, None) => 0,
+            };
+            let mut v = json!({ "slug": slug, "title": title, "folder": r.get::<String, _>("folder_path"),
+                "modified": r.get::<String, _>("modified_at"),
+                "can_be_changed": r.get::<Option<String>, _>("apple_id").is_none(),
+                "text": parts[part] });
+            let mut label = format!("Read “{title}”");
+            if parts.len() > 1 {
+                v["part"] = json!(format!(
+                    "{} of {}. For the rest, call read_note again with part or about; do not go through all of them.",
+                    part + 1,
+                    parts.len()
+                ));
+                if a.filled("part").is_none() {
+                    v["outline"] = json!(reading::outline(&parts));
+                }
+                label += &format!(", part {} of {}", part + 1, parts.len());
             }
-            let cut = text.char_indices().nth(MAX_NOTE_CHARS).map(|(i, _)| i);
-            if let Some(i) = cut {
-                text.truncate(i);
-            }
-            let mut o = Outcome::read(
-                format!("Read “{title}”"),
-                json!({ "slug": slug, "title": title, "folder": r.get::<String, _>("folder_path"),
-                    "modified": r.get::<String, _>("modified_at"),
-                    "can_be_changed": r.get::<Option<String>, _>("apple_id").is_none(),
-                    "text": text, "cut_short": cut.is_some() }),
-            );
+            let mut o = Outcome::read(label, v);
             o.href = Some(format!("/wiki/{slug}"));
             o
+        }
+
+        "look_at_pictures" => {
+            let (what, href, from) = if a.filled("task").is_some() {
+                let id = a.number("task").map(|n| n as i64).unwrap_or_default();
+                let t = any_task(st, id, day).await?.0;
+                let seen = files::list(pool, id).await?;
+                let from: Vec<_> = seen
+                    .iter()
+                    .filter(|f| f.width.is_some())
+                    .filter_map(|f| {
+                        let path = files::path(&st.cfg, &f.hash, files::Size::Original)?;
+                        Some((f.name.clone(), path))
+                    })
+                    .collect();
+                (t.title, t.context_href, from)
+            } else {
+                let r = one_note(st, &a.need("note")?).await?;
+                let rows: Vec<(Option<String>, String)> = sqlx::query_as(
+                    "SELECT title, media_path FROM attachments
+                      WHERE note_id = ? AND kind = 'image' AND media_path IS NOT NULL ORDER BY id",
+                )
+                .bind(r.get::<i64, _>("id"))
+                .fetch_all(pool)
+                .await?;
+                let from = rows
+                    .into_iter()
+                    .map(|(title, path)| {
+                        let file = path.trim_start_matches("/media/");
+                        (title.unwrap_or_default(), st.cfg.media_dir().join(file))
+                    })
+                    .collect();
+                let slug: String = r.get("slug");
+                (r.get("title"), format!("/wiki/{slug}"), from)
+            };
+            if from.is_empty() {
+                return Err(service::invalid(format!("“{what}” has no pictures")));
+            }
+            let shown = &from[..from.len().min(PICTURES)];
+            let made = futures_util::future::join_all(
+                shown
+                    .iter()
+                    .map(|(_, path)| files::as_jpeg(path, PICTURE_SIDE)),
+            )
+            .await;
+            let (mut names, mut pictures) = (vec![], vec![]);
+            for ((name, _), jpeg) in shown.iter().zip(made) {
+                match jpeg {
+                    Ok(bytes) => {
+                        names.push(name.as_str());
+                        pictures.push(STANDARD.encode(bytes));
+                    }
+                    Err(e) => tracing::warn!("a picture of “{what}”: {e:#}"),
+                }
+            }
+            if pictures.is_empty() {
+                return Err(service::invalid("these pictures could not be read"));
+            }
+            let mut o = Outcome::read(
+                match pictures.len() {
+                    1 => format!("Looked at the picture in “{what}”"),
+                    n => format!("Looked at {n} pictures in “{what}”"),
+                },
+                json!({ "pictures": names, "not_shown": from.len() - pictures.len(),
+                    "where": "in the next message" }),
+            );
+            o.href = Some(href);
+            o.pictures = pictures;
+            o
+        }
+
+        "read_task" => {
+            let id = a.id()?;
+            let (t, archived) = any_task(st, id, day).await?;
+            let when = |at: &str| {
+                DateTime::parse_from_rfc3339(at)
+                    .map(|t| {
+                        t.with_timezone(&st.cfg.tz)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut v = task_json(&t);
+            v["archived"] = json!(archived);
+            let (created, completed, seconds): (String, Option<String>, i64) = sqlx::query_as(
+                "SELECT created_at, completed_at,
+                        (SELECT COALESCE(sum(seconds), 0) FROM focus_log WHERE task_id = tasks.id)
+                   FROM tasks WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+            v["created"] = json!(when(&created));
+            if t.status == "done" {
+                v["completed"] = json!(completed.as_deref().map(when));
+            }
+            if seconds > 0 {
+                v["time_focused"] = json!(focus::spent(seconds));
+            }
+            let steps: Vec<(String, bool)> = sqlx::query_as(
+                "SELECT text, done FROM checklist_items WHERE task_id = ? ORDER BY id",
+            )
+            .bind(id)
+            .fetch_all(pool)
+            .await?;
+            if !steps.is_empty() {
+                v["checklist"] = steps
+                    .iter()
+                    .map(|(text, done)| json!({ "step": text, "done": done }))
+                    .collect();
+            }
+            let log: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT at, kind, body FROM (SELECT * FROM task_log WHERE task_id = ? ORDER BY id DESC LIMIT 60) ORDER BY id",
+            )
+            .bind(id)
+            .fetch_all(pool)
+            .await?;
+            for (kind, name) in [("comment", "comments"), ("moved", "history")] {
+                let lines: Vec<String> = log
+                    .iter()
+                    .filter(|(_, k, _)| k == kind)
+                    .map(|(at, _, body)| format!("{}: {body}", when(at)))
+                    .collect();
+                if !lines.is_empty() {
+                    v[name] = json!(lines);
+                }
+            }
+            let mut attached = vec![];
+            for f in files::list(pool, id).await? {
+                let mut file = json!({ "name": f.name, "type": f.mime });
+                if f.mime == "text/plain"
+                    && let Some(path) = files::path(&st.cfg, &f.hash, files::Size::Original)
+                {
+                    file["text"] = json!(start_of(&path).await);
+                } else if f.width.is_some() {
+                    file["to_see_it"] = json!("look_at_pictures");
+                }
+                attached.push(file);
+            }
+            if !attached.is_empty() {
+                v["files"] = json!(attached);
+            }
+            let mut o = Outcome::read(format!("Read “{}”", t.title), v);
+            o.href = Some(t.context_href);
+            o
+        }
+
+        "read_focus" => {
+            let to = match a.filled("to") {
+                Some(d) => parse_day(&d, day)?,
+                None => day,
+            };
+            let from = match a.filled("from") {
+                Some(d) => parse_day(&d, day)?,
+                None => to - chrono::Duration::days(6),
+            };
+            let rows: Vec<(String, i64, bool, Option<String>)> = sqlx::query_as(
+                "SELECT l.ended_at, l.seconds, l.finished, t.title
+                   FROM focus_log l LEFT JOIN tasks t ON t.id = l.task_id
+                  WHERE l.ended_at >= ? AND l.ended_at < ? ORDER BY l.ended_at",
+            )
+            // a day more on both sides: these are in UTC
+            .bind((from - chrono::Duration::days(1)).to_string())
+            .bind((to + chrono::Duration::days(2)).to_string())
+            .fetch_all(pool)
+            .await?;
+            let mut days: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+            let mut tasks: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+            let mut total = 0;
+            for (ended, seconds, finished, task) in rows {
+                let Ok(at) = DateTime::parse_from_rfc3339(&ended) else {
+                    continue;
+                };
+                let on = at.with_timezone(&st.cfg.tz).date_naive();
+                if on < from || on > to {
+                    continue;
+                }
+                total += seconds;
+                let task = task.unwrap_or_else(|| "no task".into());
+                for sum in [
+                    days.entry(on.to_string()).or_default(),
+                    tasks.entry(task).or_default(),
+                ] {
+                    sum.0 += seconds;
+                    sum.1 += i64::from(finished);
+                }
+            }
+            let list = |m: &BTreeMap<String, (i64, i64)>| -> Value {
+                m.iter()
+                    .map(|(k, (s, n))| json!({ "of": k, "time": focus::spent(*s), "finished_sessions": n }))
+                    .collect()
+            };
+            let now = focus::timer(pool, st.cfg.tz, Utc::now().timestamp_millis()).await?;
+            Outcome::read(
+                "Looked at the focus timer",
+                json!({ "from": from.to_string(), "to": to.to_string(), "total": focus::spent(total),
+                    "per_day": list(&days), "per_task": list(&tasks),
+                    "timer_now": now.phase.map(|p| json!({
+                        "phase": if p == "focus" { "focus" } else { "break" }, "running": now.running,
+                        "minutes_left": now.left.max(0) / 60_000, "task": now.task.map(|t| t.title) })) }),
+            )
         }
 
         "list_tasks" => {
@@ -600,6 +899,7 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
                 "today" => f.today = Some(day),
                 "inbox" => f.inbox = true,
                 "done" => f.status = Some("done".into()),
+                "archived" => (f.archived, f.include_done) = (true, true),
                 _ => {}
             }
             match &at {
@@ -616,6 +916,7 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
                 "today" => "Looked at today’s tasks".to_string(),
                 "inbox" => "Looked at the inbox".to_string(),
                 "done" => "Looked at finished tasks".to_string(),
+                "archived" => "Looked at archived tasks".to_string(),
                 _ => "Looked at open tasks".to_string(),
             };
             if let Some(p) = &at {
@@ -791,19 +1092,24 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
                     json!({ "column": col.name, "means": col.status, "limit": col.wip_limit, "count": here.len(), "cards": list })
                 })
                 .collect();
-            let sprints: Vec<Value> = sprints
-                .iter()
-                .filter(|s| s.closed_at.is_none())
-                .map(|s| {
-                    let mine: Vec<&TaskView> = cards.iter().filter(|c| c.sprint_id == Some(s.id)).collect();
-                    json!({ "name": s.name, "goal": s.goal, "from": s.starts_on, "to": s.ends_on, "cards": mine.len(),
+            let (open, closed): (Vec<_>, Vec<_>) =
+                sprints.iter().partition(|s| s.closed_at.is_none());
+            let sprint_json = |s: &&boards::Sprint| {
+                let mine: Vec<&TaskView> =
+                    cards.iter().filter(|c| c.sprint_id == Some(s.id)).collect();
+                json!({ "name": s.name, "goal": s.goal, "from": s.starts_on, "to": s.ends_on, "cards": mine.len(),
                         "done": mine.iter().filter(|c| c.status == "done").count(),
-                        "current": s.starts_on <= day.to_string() })
-                })
+                        "current": s.closed_at.is_none() && s.starts_on <= day.to_string() })
+            };
+            let open: Vec<Value> = open.iter().map(sprint_json).collect();
+            // by date, so these are the latest
+            let closed: Vec<Value> = closed[closed.len().saturating_sub(6)..]
+                .iter()
+                .map(sprint_json)
                 .collect();
             let mut o = Outcome::read(
                 format!("Looked at the {name} board"),
-                json!({ "project": name, "columns": columns, "open_sprints": sprints }),
+                json!({ "project": name, "columns": columns, "open_sprints": open, "closed_sprints": closed }),
             );
             o.href = Some(format!("/projects/{slug}"));
             o
@@ -955,24 +1261,33 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
             let kind = a.filled("kind");
             let like = a.filled("query").map(|q| format!("%{q}%"));
             let rows = sqlx::query(
-                "SELECT id, kind, title, year, creator, genres, status, COALESCE(user_score, note_score) AS score
-                   FROM library_items
-                  WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR status = ?2)
-                    AND (?3 IS NULL OR title LIKE ?3 OR creator LIKE ?3 OR genres LIKE ?3)
-                  ORDER BY score DESC, title LIMIT 80",
+                "SELECT i.id, i.kind, i.title, i.year, i.creator, i.genres, i.status, i.runtime, i.overview,
+                        i.summary, n.title AS note, COALESCE(i.user_score, i.note_score) AS score
+                   FROM library_items i LEFT JOIN notes n ON n.id = i.note_id
+                  WHERE (?1 IS NULL OR i.kind = ?1) AND (?2 IS NULL OR i.status = ?2)
+                    AND (?3 IS NULL OR i.title LIKE ?3 OR i.creator LIKE ?3 OR i.genres LIKE ?3)
+                  ORDER BY score DESC, i.title LIMIT 80",
             )
             .bind(&kind)
             .bind(a.filled("status"))
             .bind(like)
             .fetch_all(pool)
             .await?;
-            let text = |r: &sqlx::sqlite::SqliteRow, k: &str| r.get::<Option<String>, _>(k);
+            let text = |r: &SqliteRow, k: &str| r.get::<Option<String>, _>(k);
             let items: Vec<Value> = rows
                 .iter()
                 .map(|r| {
-                    json!({ "id": r.get::<i64, _>("id"), "kind": text(r, "kind"), "title": text(r, "title"),
+                    let mut v = json!({ "id": r.get::<i64, _>("id"), "kind": text(r, "kind"), "title": text(r, "title"),
                         "year": text(r, "year"), "by": text(r, "creator"), "genres": text(r, "genres"),
-                        "status": text(r, "status"), "score": r.get::<Option<f64>, _>("score") })
+                        "status": text(r, "status"), "score": r.get::<Option<f64>, _>("score") });
+                    if rows.len() <= 5 {
+                        v["about"] = json!(text(r, "overview"));
+                        v["runtime"] = json!(text(r, "runtime"));
+                        v["what_andrei_thought"] = json!(text(r, "summary"));
+                        // there it may say more
+                        v["note"] = json!(text(r, "note"));
+                    }
+                    v
                 })
                 .collect();
             Outcome::read(
@@ -1084,7 +1399,7 @@ mod tests {
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), 16);
         let src = include_str!("tools.rs");
         for n in names {
             assert!(
@@ -1258,5 +1573,167 @@ mod tests {
         .unwrap()
         .result;
         assert_eq!(r["found"][0]["total"], 42.5);
+    }
+
+    #[tokio::test]
+    async fn recordings_and_long_notes_are_within_reach() {
+        let (_dir, st) = AppState::for_tests().await;
+        let st = &st;
+        let call = |name: &'static str, arguments: Value| async move {
+            run(
+                st,
+                &ToolCall {
+                    id: "c".into(),
+                    name: name.into(),
+                    arguments,
+                },
+            )
+            .await
+        };
+        let long = format!(
+            "{}\n\nThe end is about pinning.",
+            "Filler line.\n".repeat(3000)
+        );
+        for (title, text) in [
+            ("Seneca", "![New Recording](/media/a.m4a)"),
+            ("Long", &long),
+        ] {
+            call("write_note", json!({ "title": title, "markdown": text }))
+                .await
+                .ok()
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO attachments (apple_id, note_id, kind, uti, media_path, title, transcript, transcript_source)
+                     SELECT 'a', id, 'audio', 'x', '/media/a.m4a', 'New Recording', 'We learn how to die', 'whisper' FROM notes WHERE slug = 'seneca'")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        let found = async || {
+            call("search_notes", json!({ "query": "learn die" }))
+                .await
+                .ok()
+                .unwrap()
+                .result
+        };
+        assert!(found().await.is_string(), "not in the index yet");
+        crate::sync::notes::reindex_if_old(&st.cfg, &st.pool)
+            .await
+            .unwrap();
+        assert_eq!(found().await[0]["slug"], "seneca");
+
+        let r = call("read_note", json!({ "note": "Seneca (1 recording)" }))
+            .await
+            .ok()
+            .unwrap()
+            .result;
+        assert_eq!(
+            r["text"].as_str().unwrap().trim(),
+            "[Recording “New Recording”, transcript: We learn how to die]"
+        );
+        assert!(r.get("part").is_none());
+        let first = call("read_note", json!({ "note": "long" }))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(first.label, "Read “Long”, part 1 of 3");
+        let about = call("read_note", json!({ "note": "long", "about": "pinning" }))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(about.label, "Read “Long”, part 3 of 3");
+        assert!(about.result["text"].as_str().unwrap().contains("pinning"));
+        assert!(
+            call("read_note", json!({ "note": "long", "part": 4 }))
+                .await
+                .is_err()
+        );
+        assert!(
+            call("look_at_pictures", json!({ "note": "long" }))
+                .await
+                .is_err()
+        );
+
+        let index = reading::index(&st.pool).await.unwrap();
+        assert_eq!(index, "\n- no folder: Long; Seneca (1 recording)");
+        let page = reading::describe_page(&st.pool, "Seneca (/wiki/seneca)".into())
+            .await
+            .unwrap();
+        assert!(
+            page.starts_with("the note “Seneca” (1 recording)."),
+            "{page}"
+        );
+        for other in ["Tasks (/tasks)", "Wiki (/wiki)", "All (/wiki/special/all)"] {
+            let same = reading::describe_page(&st.pool, other.into())
+                .await
+                .unwrap();
+            assert_eq!(same, other);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_task_in_full_and_the_focus_timer() {
+        let (_dir, st) = AppState::for_tests().await;
+        let st = &st;
+        let call = |name: &'static str, arguments: Value| async move {
+            run(
+                st,
+                &ToolCall {
+                    id: "c".into(),
+                    name: name.into(),
+                    arguments,
+                },
+            )
+            .await
+        };
+        let made = call(
+            "create_task",
+            json!({ "title": "Lens", "checklist": "ask\npay" }),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let id = made.result["created"]["id"].as_i64().unwrap();
+        for sql in [
+            "INSERT INTO task_log (task_id, kind, body) VALUES (?, 'comment', 'Ships on Friday')",
+            "INSERT INTO focus_log (task_id, ended_at, seconds, finished) VALUES (?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), 1500, 1)",
+            "UPDATE tasks SET archived_at = '2026-01-01T00:00:00Z' WHERE id = ?",
+        ] {
+            sqlx::query(sql).bind(id).execute(&st.pool).await.unwrap();
+        }
+        let t = call("read_task", json!({ "id": id }))
+            .await
+            .ok()
+            .unwrap()
+            .result;
+        assert_eq!(t["archived"], true);
+        assert_eq!(t["checklist"][1], json!({ "step": "pay", "done": false }));
+        assert!(
+            t["comments"][0]
+                .as_str()
+                .unwrap()
+                .ends_with(": Ships on Friday")
+        );
+        assert_eq!(t["time_focused"], "25 min");
+        let list = call("list_tasks", json!({ "view": "archived" }))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(list.result[0]["title"], "Lens");
+
+        let f = call("read_focus", json!({})).await.ok().unwrap().result;
+        assert_eq!(
+            (&f["total"], &f["timer_now"]),
+            (&json!("25 min"), &Value::Null)
+        );
+        assert_eq!(
+            f["per_task"][0],
+            json!({ "of": "Lens", "time": "25 min", "finished_sessions": 1 })
+        );
+    }
+
+    #[test]
+    fn pictures_are_only_offered_to_models_that_see() {
+        let has = |vision| specs(vision).to_string().contains("look_at_pictures");
+        assert!(has(true) && !has(false));
     }
 }

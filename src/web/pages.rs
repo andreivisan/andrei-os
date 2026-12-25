@@ -102,6 +102,7 @@ const SCRIPTS: &[(&str, &str)] = &[
     ("board.js", include_str!("../../static/board.js")),
     ("files.js", include_str!("../../static/files.js")),
     ("focus.js", include_str!("../../static/focus.js")),
+    ("voice.js", include_str!("../../static/voice.js")),
     ("expenses.js", include_str!("../../static/expenses.js")),
 ];
 static ASSETS: LazyLock<String> = LazyLock::new(|| {

@@ -38,6 +38,8 @@ pub struct Model {
     /// Can call tools, i.e. look things up and change them. None = unknown.
     pub tools: Option<bool>,
     pub thinking: bool,
+    /// Can look at pictures.
+    pub vision: bool,
     pub size_gb: Option<f64>,
     /// Already in memory, so the first answer comes quickly.
     pub loaded: bool,
@@ -112,6 +114,7 @@ async fn ollama_models(
                 server: server.to_string(),
                 tools: can("tools"),
                 thinking: can("thinking").unwrap_or(false),
+                vision: can("vision").unwrap_or(false),
                 size_gb: m["size"].as_f64().map(|b| (b / 1e8).round() / 10.0),
                 loaded: is_loaded(name),
                 base: base.to_string(),
@@ -139,6 +142,7 @@ async fn openai_models(
             server: server.to_string(),
             tools: None,
             thinking: false,
+            vision: false,
             size_gb: None,
             loaded: false,
             base: base.to_string(),
@@ -169,6 +173,8 @@ pub struct Msg {
     pub tool_calls: Vec<ToolCall>,
     /// For `Role::Tool`: the call this answers.
     pub answers: Option<(String, String)>,
+    /// JPEGs, as base64.
+    pub images: Vec<String>,
 }
 
 impl Msg {
@@ -178,6 +184,7 @@ impl Msg {
             content: content.into(),
             tool_calls: vec![],
             answers: None,
+            images: vec![],
         }
     }
 
@@ -202,6 +209,18 @@ impl Msg {
                         "function": { "name": c.name, "arguments": c.arguments.to_string() } }),
                 })
                 .collect();
+        }
+        if !self.images.is_empty() {
+            match protocol {
+                Protocol::Ollama => m["images"] = json!(self.images),
+                Protocol::OpenAi => {
+                    let mut parts = vec![json!({ "type": "text", "text": self.content })];
+                    parts.extend(self.images.iter().map(|i| {
+                        json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{i}") } })
+                    }));
+                    m["content"] = json!(parts);
+                }
+            }
         }
         if let Some((id, name)) = &self.answers {
             m["tool_call_id"] = json!(id);

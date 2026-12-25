@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 
 use axum::Json;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
@@ -72,6 +72,25 @@ pub async fn chat(
         Body::from_stream(lines),
     )
         .into_response())
+}
+
+/// The page starts to listen: be ready when it has something.
+pub async fn listen(State(st): State<AppState>) -> ApiResult {
+    st.assistant.voice.prepare(&st.cfg).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// What was said, as text. The page then sends it like any typed message.
+pub async fn voice(State(st): State<AppState>, pcm: Bytes) -> ApiResult {
+    // Made-up names are one word. "Smart Glasses" Whisper can spell by itself,
+    // and ordinary words in the hint only make other mistakes likelier.
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM projects WHERE archived = 0 AND name NOT LIKE '% %' ORDER BY id LIMIT 40",
+    )
+    .fetch_all(&st.pool)
+    .await?;
+    let text = st.assistant.voice.transcribe(&st.cfg, &pcm, &names).await?;
+    Ok(Json(json!({ "text": text })))
 }
 
 pub async fn chats(State(st): State<AppState>) -> ApiResult {

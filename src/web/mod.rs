@@ -29,7 +29,7 @@ use tokio::sync::{Mutex, watch};
 use tower_http::services::ServeDir;
 use tower_http::set_header::{SetResponseHeader, SetResponseHeaderLayer};
 
-use crate::assistant::Assistant;
+use crate::assistant::{Assistant, voice};
 use crate::config::{Config, DEFAULT_PORT};
 use crate::render::LinkIndex;
 use crate::sync::{self, SyncCache, SyncReport};
@@ -230,6 +230,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/assistant/models", get(assistant::models))
         .route("/api/assistant/model", put(assistant::choose_model))
         .route("/api/assistant/chat", post(assistant::chat))
+        .route("/api/assistant/listen", post(assistant::listen))
+        .route(
+            "/api/assistant/voice",
+            post(assistant::voice).layer(DefaultBodyLimit::max(voice::MAX_BYTES)),
+        )
         .route("/api/assistant/chats", get(assistant::chats))
         .route(
             "/api/assistant/chats/{id}",
@@ -364,6 +369,8 @@ pub async fn serve(
     let listener = listen(cfg.bind.as_deref()).await?;
     cfg.bind = Some(listener.local_addr()?.to_string());
     let state = AppState::new(cfg, pool, chats)?;
+
+    sync::notes::reindex_if_old(&state.cfg, &state.pool).await?;
 
     // Background sync: once at startup, then every N minutes.
     if state.cfg.sync_interval_mins > 0 {

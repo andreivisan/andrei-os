@@ -11,6 +11,7 @@
   <script src="/static/board.js?v={{ layout.assets }}" defer></script>
   <script src="/static/files.js?v={{ layout.assets }}" defer></script>
   <script src="/static/focus.js?v={{ layout.assets }}" defer></script>
+  <script src="/static/voice.js?v={{ layout.assets }}" defer></script>
   <script src="/static/expenses.js?v={{ layout.assets }}" defer></script>
 </head>
 <body>
@@ -108,6 +109,12 @@
       <textarea name="message" rows="1" placeholder="Ask, or tell it what to change…" aria-label="Message"></textarea>
       <div class="composer__row">
         <label class="think" hidden title="Slower, better at multi-step requests"><input type="checkbox" data-think>Think first</label>
+        <div class="voice">
+          <button type="button" class="ghost" data-voice-cancel aria-label="Discard what I said" title="Discard (Esc)"><svg class="i"><use href="#i-close"/></svg></button>
+          <canvas data-voice-bars aria-hidden="true"></canvas>
+          <span class="voice__time" data-voice-time></span>
+        </div>
+        <button type="button" class="ghost" data-voice aria-label="Speak" title="Speak (V)"><svg class="i"><use href="#i-mic"/></svg><svg class="i i--stop"><use href="#i-stop"/></svg></button>
         <button type="submit" class="send" aria-label="Send"><svg class="i"><use href="#i-up"/></svg><svg class="i i--stop"><use href="#i-stop"/></svg></button>
       </div>
     </form>

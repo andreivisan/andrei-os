@@ -193,12 +193,15 @@ pub async fn history(pool: &SqlitePool, conv: i64, budget: usize) -> anyhow::Res
         let msg = match r.get::<String, _>("role").as_str() {
             "user" => {
                 turns.push(vec![]);
+                let page = r
+                    .get::<Option<String>, _>("context")
+                    .map(|page| format!("Open page: {page} "))
+                    .unwrap_or_default();
+                // Said here as well: models copy the language of the question,
+                // whatever their instructions say.
                 Msg::new(
                     Role::User,
-                    match r.get::<Option<String>, _>("context") {
-                        Some(page) => format!("{content}\n\n(Open page: {page})"),
-                        None => content,
-                    },
+                    format!("{content}\n\n({page}Answer in English.)"),
                 )
             }
             "tool" => Msg {
@@ -322,6 +325,7 @@ mod tests {
                 label: "Deleted".into(),
                 href: None,
                 undo: Some(Undo::RestoreTask { id: 1 }),
+                pictures: vec![],
             };
             add_step(&p, c.id, &call, Ok(o)).await.unwrap();
             add(&p, c.id, NewMessage::assistant("Done.", &[]))

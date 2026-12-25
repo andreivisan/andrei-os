@@ -2,10 +2,9 @@
 //!
 //! Same stack as `~/dev/rustscribe`: `transcribe-rs` (wrapping whisper-rs)
 //! with the Metal backend and energy-adaptive chunking. Apple already stores
-//! a transcript for most recordings (its transcriber does not support
-//! Romanian); the Notes sync imports those, this fills the gaps, and
-//! `andrei-os transcribe --force` re-transcribes everything. The language is
-//! auto-detected, so English and Romanian both work.
+//! a transcript for most recordings, which the Notes sync imports, but it
+//! mishears a lot ("learn how to drive" for "learn how to die"). So that one
+//! only stands until Whisper has listened, or where Whisper finds no words.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -43,6 +42,10 @@ pub fn whisper_ready(cfg: &Config) -> Result<PathBuf, String> {
     }
 }
 
+/// Everything spoken is English. Told so, Whisper does not take a short or
+/// unclear sentence for another language, and is spared looking for one.
+pub(crate) const LANGUAGE: &str = "en";
+
 static CONFIGURE_ACCELERATOR: Once = Once::new();
 
 /// Load the model (blocking, a few seconds). The accelerator preference is
@@ -50,7 +53,7 @@ static CONFIGURE_ACCELERATOR: Once = Once::new();
 /// whisper.cpp/GGML print hundreds of lines per run; routing them through
 /// whisper-rs's hooks (no log backend enabled) drops them. Failures still
 /// surface as errors from transcribe-rs.
-fn load_model(path: &Path) -> anyhow::Result<WhisperEngine> {
+pub(crate) fn load_model(path: &Path) -> anyhow::Result<WhisperEngine> {
     CONFIGURE_ACCELERATOR.call_once(|| {
         whisper_rs::install_logging_hooks();
         transcribe_rs::set_whisper_accelerator(transcribe_rs::WhisperAccelerator::Gpu);
@@ -58,7 +61,7 @@ fn load_model(path: &Path) -> anyhow::Result<WhisperEngine> {
     WhisperEngine::load(path).map_err(|e| anyhow::anyhow!("load Whisper model: {e}"))
 }
 
-/// Transcribe up to `limit` recordings. `force` re-does Apple transcripts too.
+/// Transcribe up to `limit` recordings. `force` does all of them again.
 pub async fn transcribe(
     cfg: &Config,
     pool: &SqlitePool,
@@ -67,11 +70,14 @@ pub async fn transcribe(
 ) -> anyhow::Result<AudioReport> {
     let mut report = AudioReport::default();
     let sql = if force {
-        "SELECT id, media_path FROM attachments WHERE kind='audio' AND media_path IS NOT NULL
-           AND COALESCE(transcript_source,'') <> 'whisper' ORDER BY id LIMIT ?"
+        "SELECT id, media_path, COALESCE(transcript, '') <> '' AS has_text FROM attachments
+          WHERE kind='audio' AND media_path IS NOT NULL ORDER BY id LIMIT ?"
     } else {
-        "SELECT id, media_path FROM attachments WHERE kind='audio' AND media_path IS NOT NULL
-           AND (transcript IS NULL OR transcript = '') ORDER BY id LIMIT ?"
+        // 'kept': Whisper found nothing, so Apple's stays
+        "SELECT id, media_path, COALESCE(transcript, '') <> '' AS has_text FROM attachments
+          WHERE kind='audio' AND media_path IS NOT NULL
+            AND COALESCE(transcript_source, '') NOT IN ('whisper', 'kept')
+          ORDER BY has_text, id DESC LIMIT ?"
     };
     let rows = sqlx::query(sql).bind(limit).fetch_all(pool).await?;
     report.pending = rows.len();
@@ -81,10 +87,15 @@ pub async fn transcribe(
     let model_path = match whisper_ready(cfg) {
         Ok(p) => p,
         Err(e) => {
-            report.warnings.push(format!(
-                "{} recording(s) without transcript: {e}",
-                rows.len()
-            ));
+            let without = rows
+                .iter()
+                .filter(|r| !r.get::<bool, _>("has_text"))
+                .count();
+            if without > 0 {
+                report
+                    .warnings
+                    .push(format!("{without} recording(s) without transcript: {e}"));
+            }
             return Ok(report);
         }
     };
@@ -114,6 +125,16 @@ pub async fn transcribe(
         };
         let _ = std::fs::remove_file(&wav);
         match result {
+            // Whisper hears no words: not again at every sync
+            Ok(text) if text.is_empty() && r.get("has_text") => {
+                sqlx::query("UPDATE attachments SET transcript_source = 'kept' WHERE id = ? AND transcript_source = 'apple'")
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+            }
+            Ok(text) if text.is_empty() => report
+                .warnings
+                .push(format!("transcribe {}: no words in it", file.display())),
             Ok(text) => {
                 sqlx::query(
                     "UPDATE attachments SET transcript=?, transcript_source='whisper', transcribed_at=? WHERE id=?",
@@ -129,6 +150,11 @@ pub async fn transcribe(
                 .warnings
                 .push(format!("transcribe {}: {e}", file.display())),
         }
+    }
+    if report.transcribed > 0 {
+        let mut tx = crate::db::write(pool).await?;
+        super::notes::reindex(&mut tx, &cfg.content_dir()).await?;
+        tx.commit().await?;
     }
     Ok(report)
 }
@@ -181,7 +207,7 @@ async fn to_wav(cfg: &Config, input: &Path, wav: &Path) -> anyhow::Result<()> {
 }
 
 /// Feed the WAV to the model in ~25 s chunks cut at quiet points (the
-/// rustscribe settings), with the language left to auto-detection.
+/// rustscribe settings). Empty when there are no words in it.
 fn transcribe_wav(model: &mut dyn SpeechModel, wav: &Path) -> anyhow::Result<String> {
     let mut reader = hound::WavReader::open(wav)?;
     let spec = reader.spec();
@@ -202,8 +228,11 @@ fn transcribe_wav(model: &mut dyn SpeechModel, wav: &Path) -> anyhow::Result<Str
         min_chunk_secs: 0.0,
         ..Default::default()
     };
-    // language: None = whisper.cpp auto-detects (per chunk).
-    let mut chunker = EnergyAdaptiveChunked::new(config, TranscribeOptions::default());
+    let options = TranscribeOptions {
+        language: Some(LANGUAGE.into()),
+        ..Default::default()
+    };
+    let mut chunker = EnergyAdaptiveChunked::new(config, options);
     let mut buffer: Vec<f32> = Vec::with_capacity(16_000);
     for sample in reader.samples::<i16>() {
         buffer.push(f32::from(sample?) / 32768.0);
@@ -214,9 +243,64 @@ fn transcribe_wav(model: &mut dyn SpeechModel, wav: &Path) -> anyhow::Result<Str
     }
     chunker.feed(model, &buffer)?;
     let result = chunker.finish(model)?;
-    let text = result.text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() {
-        anyhow::bail!("empty transcript");
+    Ok(result.text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn note_with_recordings(pool: &SqlitePool, rows: &[(i64, Option<&str>, Option<&str>)]) {
+        sqlx::query("INSERT INTO notes (id, slug, title, title_key, area, folder_path, rel_path, content_hash, created_at, modified_at)
+                     VALUES (1,'n','N','n','inbox','','n.md','','','')")
+            .execute(pool)
+            .await
+            .unwrap();
+        for (id, text, source) in rows {
+            sqlx::query("INSERT INTO attachments (id, apple_id, note_id, kind, uti, media_path, transcript, transcript_source)
+                         VALUES (?1, ?1, 1, 'audio', 'x', '/media/gone.m4a', ?2, ?3)")
+                .bind(id)
+                .bind(text)
+                .bind(source)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
     }
-    Ok(text)
+
+    #[tokio::test]
+    async fn without_a_model_only_missing_transcripts_are_worth_a_warning() {
+        let pool = crate::db::open_memory().await.unwrap();
+        let mut cfg = Config::from_env().unwrap();
+        cfg.whisper_model = "/nowhere/ggml.bin".into();
+        note_with_recordings(&pool, &[(1, Some("hello"), Some("apple"))]).await;
+        let r = transcribe(&cfg, &pool, 10, false).await.unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        sqlx::query("UPDATE attachments SET transcript = NULL, transcript_source = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = transcribe(&cfg, &pool, 10, false).await.unwrap();
+        assert!(r.warnings[0].starts_with("1 recording(s) without transcript"));
+    }
+
+    #[tokio::test]
+    async fn what_whisper_did_or_could_not_do_is_not_repeated() {
+        let pool = crate::db::open_memory().await.unwrap();
+        let mut cfg = Config::from_env().unwrap();
+        cfg.whisper_model = "/nowhere/ggml.bin".into();
+        note_with_recordings(
+            &pool,
+            &[
+                (1, Some("a"), Some("whisper")),
+                (2, Some("b"), Some("kept")),
+                (3, Some("c"), Some("apple")),
+                (4, None, None),
+            ],
+        )
+        .await;
+        let pending = async |force| transcribe(&cfg, &pool, 10, force).await.unwrap().pending;
+        assert_eq!(pending(false).await, 2);
+        assert_eq!(pending(true).await, 4);
+    }
 }

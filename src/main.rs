@@ -35,7 +35,7 @@ enum Cmd {
     Widget,
     /// Transcribe Notes audio recordings with Whisper (in-process, Metal).
     Transcribe {
-        /// Also replace Apple's own transcripts (e.g. for Romanian recordings).
+        /// Also those that Whisper has transcribed before.
         #[arg(long)]
         force: bool,
     },

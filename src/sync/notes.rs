@@ -415,7 +415,7 @@ pub async fn sync(cfg: &Config, pool: &SqlitePool) -> anyhow::Result<NotesReport
                     title=excluded.title,
                     transcript = CASE WHEN attachments.transcript_source = 'whisper' THEN attachments.transcript
                                       ELSE COALESCE(excluded.transcript, attachments.transcript) END,
-                    transcript_source = CASE WHEN attachments.transcript_source = 'whisper' THEN 'whisper'
+                    transcript_source = CASE WHEN attachments.transcript_source IN ('whisper', 'kept') THEN attachments.transcript_source
                                       ELSE COALESCE(excluded.transcript_source, attachments.transcript_source) END,
                     transcribed_at = COALESCE(attachments.transcribed_at, excluded.transcribed_at)",
             )
@@ -697,8 +697,29 @@ fn remove_stale(dir: &Path, keep: &HashSet<PathBuf>) -> std::io::Result<bool> {
     Ok(empty)
 }
 
+/// Raised when the index holds something new, so that `reindex_if_old` fills it
+/// in for notes that have not changed since.
+const INDEX_VERSION: &str = "2"; // 2: what is said in recordings
+
+pub async fn reindex_if_old(cfg: &Config, pool: &SqlitePool) -> anyhow::Result<()> {
+    let mut tx = crate::db::write(pool).await?;
+    let have: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'index_version'")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if have.as_deref() != Some(INDEX_VERSION) {
+        reindex(&mut tx, &cfg.content_dir()).await?;
+        sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('index_version', ?)")
+            .bind(INDEX_VERSION)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Rebuild links, categories, leads and the search index from the Markdown
-/// files referenced by the notes table.
+/// files referenced by the notes table, and the transcripts of recordings.
 pub async fn reindex(conn: &mut SqliteConnection, content_dir: &Path) -> anyhow::Result<()> {
     let rows = sqlx::query("SELECT id, slug, title, area, folder_path, rel_path FROM notes")
         .fetch_all(&mut *conn)
@@ -709,6 +730,17 @@ pub async fn reindex(conn: &mut SqliteConnection, content_dir: &Path) -> anyhow:
         .collect();
     let index = LinkIndex::new(&articles);
     let none = |_: &str| None;
+    let mut spoken: HashMap<i64, String> = HashMap::new();
+    let transcripts: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT note_id, transcript FROM attachments WHERE transcript <> '' ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (note, text) in transcripts {
+        let all = spoken.entry(note).or_default();
+        all.push('\n');
+        all.push_str(&text);
+    }
 
     sqlx::query("DELETE FROM note_links")
         .execute(&mut *conn)
@@ -764,7 +796,7 @@ pub async fn reindex(conn: &mut SqliteConnection, content_dir: &Path) -> anyhow:
         sqlx::query("INSERT INTO notes_fts (rowid, title, body) VALUES (?,?,?)")
             .bind(id)
             .bind(&title)
-            .bind(&out.plain)
+            .bind(out.plain + spoken.get(&id).map_or("", String::as_str))
             .execute(&mut *conn)
             .await?;
         sqlx::query("UPDATE notes SET lead = ? WHERE id = ?")

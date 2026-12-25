@@ -57,16 +57,16 @@ Notes outside the `AndreiOS` folder are ignored (change with `ANDREIOS_NOTES_ROO
 - **Library**: Netflix-style shelves; IMDB-style title pages with your score,
   your summary, synopsis, credits. Metadata from TMDB (films, TV) and Open
   Library (books); posters are cached locally.
-- **Voice notes**: audio recordings in notes get a player and a transcript —
-  Apple's own when available, otherwise Whisper, run in-process on the GPU
-  (language auto-detected, so Romanian works too; Apple's transcriber has no Romanian).
-- **Assistant** (`⌘J`): talk to your second brain with a model that runs on
-  this Mac. See below.
+- **Voice notes**: audio recordings in notes get a player and a transcript, and
+  search finds what is said in them. Whisper writes it, in-process on the GPU.
+  Until it has, Apple's own transcript is shown.
+- **Assistant** (`⌘J`, or `V` to speak): talk to your second brain with a model
+  that runs on this Mac. See below.
 - **Notes written here**: "New note" in the wiki, or ask the assistant. They are
   Markdown files owned by AndreiOS (`app-notes/`); Apple Notes is never written to.
 
 Keyboard: `⌘K` or `/` search and commands, `⌘J` assistant, `N` new task, `F`
-focus timer. On a board: arrows walk between cards, `Shift` + arrows carry the
+focus timer, `V` speak to the assistant. On a board: arrows walk between cards, `Shift` + arrows carry the
 card, `Enter` opens it, `F` starts the timer on it.
 
 ## Boards
@@ -155,11 +155,31 @@ mistakes when changing things.
 
 Drag the line on the panel's left edge to make it wider; double-click resets it.
 
-It can search and read notes, list, add, change and delete tasks, move cards on
-a board, read the calendar and your expenses, write its own notes, and add or
-rate library titles. Every change is
+It can read everything in AndreiOS: notes with what is said in their recordings,
+pictures (with a model that sees), tasks with their checklist, comments, history
+and text files, boards and sprints, the calendar, expenses, the focus timer and
+the library. It gets the list of all notes with every question. Long notes are
+read in parts of 16 KB, with an outline to pick from.
+
+It can add, change and delete tasks, move cards on a board, write its own notes,
+and add or rate library titles. Every change is
 listed in the chat with an **Undo**. Completing a Reminders task still completes
 it in Reminders. Conversations stay in `chat.db`.
+
+### Speaking
+
+Press `V` anywhere, or the microphone in the message box or on Home. Then:
+
+- `↑` or `Enter` writes down what you said and sends it;
+- `■` puts it in the message box, to check or change first;
+- `✕` or `Esc` throws it away.
+
+The same Whisper model as for voice notes does this (see Transcription). The
+sound goes from the browser to AndreiOS on this Mac and is not saved. Speak
+English: that is all Whisper listens for, and what the assistant answers in.
+One-word project names are given to Whisper, so that it spells them right. The model is
+loaded while you speak and let go after three minutes without use. Browser and
+macOS each ask once for the microphone; the browser asks again for another port.
 
 ## Run it
 
@@ -209,9 +229,12 @@ is needed; a hard link shares rustscribe's copy without using more disk:
 ```sh
 mkdir -p ~/Library/Application\ Support/AndreiOS/models
 ln ~/dev/rustscribe/models/ggml-large-v3-turbo.bin ~/Library/Application\ Support/AndreiOS/models/
-andrei-os transcribe           # recordings without a transcript (sync does up to 10 each run)
-andrei-os transcribe --force   # replace Apple's transcripts too
+andrei-os transcribe           # what Whisper has not done yet (sync does up to 10 each run)
+andrei-os transcribe --force   # all of them again
 ```
+
+The first use after installing a new build takes about 7 seconds longer: macOS
+prepares the GPU code for it.
 
 ### Run it in the background (launchd)
 
@@ -250,7 +273,7 @@ src/sync/         sync engine: notes → Markdown files + index, reminders → t
 src/service/      changes to tasks, boards, files, the timer, notes, library and
                   expenses, shared by the API and the assistant
 src/expenses/     spreadsheets → payments (table, detect), and the monthly report
-src/assistant/    model servers, tools, the conversation loop, chat history
+src/assistant/    model servers, tools, the conversation loop, chat history, speech
 src/widget.rs     the floating timer: AppKit, in a process of its own that the
                   server starts (`andrei-os widget`) and talks to over a pipe
 src/render.rs     Markdown → HTML (wiki links, auto-links, TOC, audio players)

@@ -3,6 +3,7 @@
 //! has to load the originals.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
@@ -238,15 +239,7 @@ async fn preview(cfg: &Config, hash: &str, mime: &str) -> anyhow::Result<Option<
     let small = file(Size::Preview);
     if !small.exists() {
         let from = file(Size::Original);
-        let ask = ["-g", "pixelWidth", "-g", "pixelHeight"];
-        let longest = sips(&ask, &from, None)
-            .await?
-            .lines()
-            .filter_map(|l| l.split(": ").nth(1)?.trim().parse::<f64>().ok())
-            .fold(0.0, f64::max) as u32;
-        if longest == 0 {
-            anyhow::bail!("not a picture sips can read");
-        }
+        let longest = longest_side(&from).await?;
         if needs_large(mime) {
             shrink(&from, &file(Size::Large), longest.min(LARGE)).await?;
         }
@@ -256,6 +249,35 @@ async fn preview(cfg: &Config, hash: &str, mime: &str) -> anyhow::Result<Option<
     Ok(Some(
         jpeg_shape(&tokio::fs::read(&small).await?).context("unreadable preview")?,
     ))
+}
+
+/// sips would also make a small picture bigger, so it has to be asked first.
+async fn longest_side(from: &Path) -> anyhow::Result<u32> {
+    let ask = ["-g", "pixelWidth", "-g", "pixelHeight"];
+    let longest = sips(&ask, from, None)
+        .await?
+        .lines()
+        .filter_map(|l| l.split(": ").nth(1)?.trim().parse::<f64>().ok())
+        .fold(0.0, f64::max) as u32;
+    if longest == 0 {
+        anyhow::bail!("not a picture sips can read");
+    }
+    Ok(longest)
+}
+
+/// Any picture macOS can read, as a JPEG no longer than `most` on a side.
+pub async fn as_jpeg(from: &Path, most: u32) -> anyhow::Result<Vec<u8>> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let to = std::env::temp_dir().join(format!(
+        "andrei-os-{}-{}.jpg",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let made = shrink(from, &to, longest_side(from).await?.min(most)).await;
+    let bytes = tokio::fs::read(&to).await;
+    let _ = tokio::fs::remove_file(&to).await;
+    made?;
+    Ok(bytes?)
 }
 
 async fn shrink(from: &Path, to: &Path, longest: u32) -> anyhow::Result<()> {

@@ -406,6 +406,7 @@ document.addEventListener('keydown', (e) => {
   const mod = e.metaKey || e.ctrlKey;
   if (mod && !e.shiftKey && !e.altKey && e.key === 'k') { e.preventDefault(); palette.open ? palette.close() : openPalette(); return; }
   if (mod && !e.shiftKey && !e.altKey && e.key === 'j') { e.preventDefault(); toggleAssistant(); return; }
+  if (e.key === 'Escape' && !$('dialog[open]') && recording) { recording.cancel(); return; }
   if (e.key === 'Escape' && !$('dialog[open]') && assistantOpen()) { toggleAssistant(false); return; }
   if (mod || e.altKey || $('dialog[open]') || e.target.closest('input, textarea, select, [contenteditable]')) { return; }
   if (e.key === '/') { e.preventDefault(); openPalette(); }
@@ -513,13 +514,14 @@ let models = [];
 let conversation = Number(store.get('chat')) || null;
 let answering = null; // AbortController while an answer is being made
 let chatLoaded = false;
+let recording = null; // set by voice.js while you speak: { finish(send), cancel() }
 
 const assistantOpen = () => document.body.classList.contains('assistant-open');
 function toggleAssistant(open = !assistantOpen(), focus = true) {
   document.body.classList.toggle('assistant-open', open);
   panel.inert = !open;
   store.set('assistant', open ? '1' : null);
-  if (!open) { return; }
+  if (!open) { recording?.cancel(); return; }
   loadModels();
   if (!chatLoaded) { chatLoaded = true; openChat(conversation); }
   if (focus) { composer.elements.message.focus({ preventScroll: true }); }
@@ -658,6 +660,7 @@ on('submit', '[data-ask]', (e, f) => {
 
 composer.addEventListener('submit', (e) => {
   e.preventDefault();
+  if (recording) { recording.finish(true); return; }
   if (answering) { answering.abort(); return; }
   const text = composer.elements.message.value.trim();
   if (text) { composer.reset(); showThink(); send(text); }
