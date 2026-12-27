@@ -8,6 +8,7 @@
 //! - body text is passed through verbatim: literal Markdown the user typed
 //!   (backticks, `**bold**`, `1. ` lists) is intentional and should render.
 
+use crate::render::{plain_title, without_hashes};
 use std::collections::HashMap;
 
 use super::proto::{AttributeRun, Note};
@@ -353,7 +354,7 @@ pub fn convert(
     {
         let plain = p.plain();
         let mut lines = plain.split('\u{2028}');
-        title = lines.next().unwrap_or("").trim().to_string();
+        title = plain_title(lines.next().unwrap_or(""));
         let rest: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
         if !rest.is_empty() {
             blocks.push(Block::Para(rest.join("\\\n")));
@@ -421,9 +422,10 @@ pub fn convert(
             match kind {
                 Kind::Title | Kind::Heading | Kind::Subheading => {
                     let text = render_inline(&p.segs, Mode::Plain, "");
-                    let text = text.trim();
+                    let text = without_hashes(&text);
                     // Notes often repeat the title as their first heading.
-                    let dup = !first_heading_checked && text.to_lowercase() == title_key;
+                    let dup =
+                        !first_heading_checked && plain_title(text).to_lowercase() == title_key;
                     first_heading_checked = true;
                     if !dup {
                         let hashes = if kind == Kind::Subheading {
@@ -595,6 +597,20 @@ mod tests {
             "Intro with `code` and **bold**.\n\n## 1. Flow\n\n- one\n- two\n\n1. first\n2. second\n\n\
              ````\nfn main() {\n    println!(\"```\");\n}\n````\n\n### Sub\n\nend\n"
         );
+    }
+
+    /// Notes written or pasted as Markdown, whatever style Apple gave the line.
+    #[test]
+    fn headings_typed_as_markdown() {
+        let n = note(&[
+            ("# My **2027** Plan\n", None),
+            ("# My 2027 Plan\n", Some(1)), // duplicate of title: dropped
+            ("## Styled and typed\n", Some(1)),
+            ("## Only typed\n", None),
+        ]);
+        let c = convert(&n, &none);
+        assert_eq!(c.title, "My 2027 Plan");
+        assert_eq!(c.markdown, "## Styled and typed\n\n## Only typed\n");
     }
 
     #[test]

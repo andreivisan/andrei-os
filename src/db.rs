@@ -69,6 +69,7 @@ pub async fn open_apple_readonly(path: &Path) -> anyhow::Result<SqlitePool> {
     if !path.exists() {
         anyhow::bail!("{} not found", path.display());
     }
+    crate::apple::check_access(path)?;
     let opts = SqliteConnectOptions::new()
         .filename(path)
         .read_only(true)
@@ -77,11 +78,6 @@ pub async fn open_apple_readonly(path: &Path) -> anyhow::Result<SqlitePool> {
         .max_connections(1)
         .connect_with(opts)
         .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "cannot open {}: {e}. If this runs under launchd, grant the binary Full Disk Access.",
-                path.display()
-            )
-        })?;
+        .map_err(|e| anyhow::anyhow!("cannot open {}: {e}", path.display()))?;
     Ok(pool)
 }

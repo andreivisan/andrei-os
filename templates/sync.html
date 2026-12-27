@@ -5,6 +5,13 @@
   <button class="btn btn--primary" type="button" data-sync>Sync now</button>
 </header>
 <p class="lede">AndreiOS reads Apple Notes, Reminders and Calendar from their local databases, read-only, every few minutes. Completing a Reminders task here also completes it in Reminders.</p>
+{% if let Some(how) = allow %}
+<section class="section">
+  <h2 class="label">Full Disk Access is missing</h2>
+  <p class="lede">macOS keeps AndreiOS from reading Notes, Reminders and Calendar. {{ how }}</p>
+  <p><a class="btn" href="x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles">Open Full Disk Access</a></p>
+</section>
+{% endif %}
 <section class="section">
   <h2 class="label">Sources</h2>
   <div class="list">

@@ -516,6 +516,43 @@ fn media_html(src: &str, alt: &str, ctx: &RenderCtx<'_>) -> String {
     }
 }
 
+/// "## Plan ##" -> "Plan". A tag ("#plan") is not a heading.
+pub fn without_hashes(line: &str) -> &str {
+    let line = line.trim();
+    let rest = line.trim_start_matches('#');
+    if !(1..=6).contains(&(line.len() - rest.len())) || !rest.starts_with(char::is_whitespace) {
+        return line;
+    }
+    let rest = rest.trim();
+    match rest.rsplit_once(char::is_whitespace) {
+        Some((text, end)) if end.chars().all(|c| c == '#') => text.trim_end(),
+        _ => rest,
+    }
+}
+
+/// A title without the Markdown it was typed with: "# My **plan**" -> "My plan".
+/// It is read as a heading, where "1. Flow" and "- x" are ordinary text.
+pub fn plain_title(line: &str) -> String {
+    let typed = without_hashes(line);
+    // a last "#" would close the heading: "Learning F #"
+    let md = match typed.strip_suffix('#') {
+        Some(start) => format!("# {start}\\#"),
+        None => format!("# {typed}"),
+    };
+    let mut out = String::with_capacity(typed.len());
+    for event in Parser::new(&md) {
+        match event {
+            // "Vec<T>" is a title too, not HTML
+            Event::Text(t) | Event::Code(t) | Event::InlineHtml(t) | Event::Html(t) => {
+                out.push_str(&t);
+            }
+            _ => {}
+        }
+    }
+    let out = out.trim();
+    if out.is_empty() { typed } else { out }.to_string()
+}
+
 /// Plain text of Markdown (for search and leads), without rendering links.
 pub fn plain_text(md: &str) -> String {
     let idx = LinkIndex::default();
@@ -534,6 +571,36 @@ pub fn plain_text(md: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_lose_their_markdown_and_nothing_else() {
+        for (typed, title) in [
+            ("# My 2027 Plan", "My 2027 Plan"),
+            ("###  Deep \u{a0}", "Deep"),
+            ("#\u{a0}Pasted", "Pasted"),
+            ("## Plan ##", "Plan"),
+            ("**Bold** and *soft* `code`", "Bold and soft code"),
+            ("# [Tokio](https://tokio.rs) notes", "Tokio notes"),
+            // not Markdown, or not in a title
+            ("#hudward ideas", "#hudward ideas"),
+            ("Why C#", "Why C#"),
+            ("Learning F #", "Learning F #"),
+            ("# C #", "C"),
+            ("1. Flow", "1. Flow"),
+            ("- 5 degrees", "- 5 degrees"),
+            ("> 9000", "> 9000"),
+            ("Vec<T> and Box<dyn Fn()>", "Vec<T> and Box<dyn Fn()>"),
+            ("2 * 3 * 4 = 24", "2 * 3 * 4 = 24"),
+            ("snake_case_names", "snake_case_names"),
+            ("AT&T, [draft], [[Tokio]]", "AT&T, [draft], [[Tokio]]"),
+            ("####### seven", "####### seven"),
+            ("#", "#"),
+            ("🦀 Rust", "🦀 Rust"),
+            ("", ""),
+        ] {
+            assert_eq!(plain_title(typed), title, "{typed:?}");
+        }
+    }
 
     fn idx() -> LinkIndex {
         LinkIndex::new(&[

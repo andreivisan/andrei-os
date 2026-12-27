@@ -1281,6 +1281,8 @@ pub struct SyncTpl {
     layout: Layout,
     runs: Vec<RunView>,
     checks: Vec<(String, bool, String)>,
+    /// How to let AndreiOS read Apple's data, when it may not.
+    allow: Option<&'static str>,
 }
 
 pub async fn sync_log(State(st): State<AppState>) -> PageResult {
@@ -1307,6 +1309,10 @@ pub async fn sync_log(State(st): State<AppState>) -> PageResult {
         .collect();
     let cfg = &st.cfg;
     let readable = |p: &std::path::Path| std::fs::File::open(p).is_ok();
+    let allow = [&cfg.notes_db, &cfg.reminders_stores, &cfg.calendar_db]
+        .into_iter()
+        .any(|p| crate::apple::check_access(p).is_err())
+        .then(crate::apple::how_to_allow);
     let whisper = crate::sync::audio::whisper_ready(cfg);
     let checks = vec![
         (
@@ -1351,6 +1357,7 @@ pub async fn sync_log(State(st): State<AppState>) -> PageResult {
         layout: layout(&st, "sync", "Sync").await?,
         runs,
         checks,
+        allow,
     })
 }
 

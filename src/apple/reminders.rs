@@ -37,6 +37,7 @@ pub struct Reminder {
 
 /// Read reminders from every store in `stores_dir`.
 pub async fn read_all(stores_dir: &Path, tz: Tz) -> anyhow::Result<Vec<Reminder>> {
+    super::check_access(stores_dir)?;
     let mut out = Vec::new();
     let mut entries: Vec<_> = std::fs::read_dir(stores_dir)
         .map_err(|e| anyhow::anyhow!("{}: {e}", stores_dir.display()))?

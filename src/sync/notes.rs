@@ -13,7 +13,7 @@ use crate::apple::notes::store::{NoteStore, RawAttachment};
 use crate::apple::notes::{table, transcript};
 use crate::config::Config;
 use crate::model::{area_from_folder, area_label};
-use crate::render::{LinkIndex, RenderCtx, render};
+use crate::render::{LinkIndex, RenderCtx, plain_title, render};
 use crate::sync::library;
 use crate::sync::tasks::{self, SourceTask};
 use crate::text::{hash_hex, match_key, slugify};
@@ -305,7 +305,7 @@ pub async fn sync(cfg: &Config, pool: &SqlitePool) -> anyhow::Result<NotesReport
         }
 
         let title = if conv.title.is_empty() {
-            rn.title_hint.trim().to_string()
+            plain_title(&rn.title_hint)
         } else {
             conv.title.clone()
         };

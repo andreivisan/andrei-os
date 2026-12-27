@@ -14,6 +14,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
+use crate::apple::NoAccess;
 use crate::config::Config;
 use crate::time::now_iso;
 
@@ -80,7 +81,25 @@ fn unchanged<T: PartialEq>(now: &T, files: &Fingerprint, last: Option<&T>) -> bo
     !files.is_empty() && last == Some(now)
 }
 
+/// One missing permission blocks all three sources: say so once.
+fn failures(failed: Vec<(&str, anyhow::Error)>) -> Vec<String> {
+    let (blocked, other): (Vec<_>, Vec<_>) =
+        failed.into_iter().partition(|(_, e)| e.is::<NoAccess>());
+    let names: Vec<&str> = blocked.iter().map(|(name, _)| *name).collect();
+    let names = match names.split_last() {
+        Some((last, [])) => Some(last.to_string()),
+        Some((last, rest)) => Some(format!("{} and {last}", rest.join(", "))),
+        None => None,
+    };
+    names
+        .map(|n| format!("macOS does not let AndreiOS read {n}: it has no Full Disk Access. The Sync page shows how to allow it."))
+        .into_iter()
+        .chain(other.iter().map(|(name, e)| format!("{name}: {e:#}")))
+        .collect()
+}
+
 pub async fn run(cfg: &Config, pool: &SqlitePool, cache: &mut SyncCache) -> SyncReport {
+    let mut failed = vec![];
     let mut r = SyncReport {
         started_at: now_iso(),
         ..Default::default()
@@ -108,7 +127,7 @@ pub async fn run(cfg: &Config, pool: &SqlitePool, cache: &mut SyncCache) -> Sync
                 ));
                 r.warnings.extend(n.warnings);
             }
-            Err(e) => r.errors.push(format!("Notes: {e:#}")),
+            Err(e) => failed.push(("Notes", e)),
         }
     }
 
@@ -128,7 +147,7 @@ pub async fn run(cfg: &Config, pool: &SqlitePool, cache: &mut SyncCache) -> Sync
                     n.seen, n.inserted, n.updated, written_back
                 ));
             }
-            Err(e) => r.errors.push(format!("Reminders: {e:#}")),
+            Err(e) => failed.push(("Reminders", e)),
         }
     }
 
@@ -145,9 +164,10 @@ pub async fn run(cfg: &Config, pool: &SqlitePool, cache: &mut SyncCache) -> Sync
                     .push(format!("Calendar: {} event occurrences", n.events));
                 r.warnings.extend(n.warnings);
             }
-            Err(e) => r.errors.push(format!("Calendar: {e:#}")),
+            Err(e) => failed.push(("Calendar", e)),
         }
     }
+    r.errors = failures(failed);
     match audio::transcribe(cfg, pool, 10, false).await {
         Ok(n) => {
             if n.transcribed > 0 {
@@ -188,6 +208,39 @@ pub async fn run(cfg: &Config, pool: &SqlitePool, cache: &mut SyncCache) -> Sync
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_permission_is_said_once() {
+        let blocked = |name| (name, NoAccess.into());
+        assert!(failures(vec![]).is_empty());
+        let e = failures(vec![
+            blocked("Notes"),
+            ("Reminders", anyhow::anyhow!("broken")),
+            blocked("Calendar"),
+        ]);
+        assert_eq!(e.len(), 2);
+        assert!(e[0].contains("read Notes and Calendar: it has no Full Disk Access"));
+        assert_eq!(e[1], "Reminders: broken");
+        assert!(failures(vec![blocked("Notes")])[0].contains("read Notes: "));
+    }
+
+    #[test]
+    fn a_file_that_may_not_be_read_is_told_apart() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.sqlite");
+        std::fs::write(&file, "x").unwrap();
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let ok = |p: &Path| crate::apple::check_access(p).is_ok();
+        assert!(ok(&file) && ok(dir.path()) && ok(&dir.path().join("missing")));
+        mode(&file, 0o000);
+        assert!(!ok(&file));
+        mode(dir.path(), 0o000);
+        assert!(!ok(dir.path()));
+        mode(dir.path(), 0o700);
+    }
 
     #[test]
     fn a_source_is_skipped_only_while_its_files_are_the_same() {

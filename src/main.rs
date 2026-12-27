@@ -46,7 +46,42 @@ fn main() -> anyhow::Result<()> {
     if let Some(Cmd::Widget) = cli.cmd {
         return andrei_os::widget::run(); // before tokio: AppKit needs this very thread
     }
+    if cli.cmd.is_none() && opened_as_app() {
+        return show();
+    }
     tokio::runtime::Runtime::new()?.block_on(run(cli))
+}
+
+/// AndreiOS.app was opened from Finder, Spotlight or the Dock: launchd starts
+/// it then, under a name of its own. (The background copy gets "serve".)
+fn opened_as_app() -> bool {
+    std::os::unix::process::parent_id() == 1
+        && std::env::var("XPC_SERVICE_NAME")
+            .is_ok_and(|n| n.starts_with("application.com.andreios.app."))
+}
+
+/// Shows the background copy in the browser, starting it if need be, instead
+/// of running a second, invisible one.
+fn show() -> anyhow::Result<()> {
+    use std::process::Command;
+    let uid = Command::new("/usr/bin/id").arg("-u").output()?.stdout;
+    let uid = String::from_utf8_lossy(&uid);
+    let job = format!("gui/{}/com.andreios.server", uid.trim());
+    // does nothing when it runs already
+    let _ = Command::new("/bin/launchctl")
+        .args(["kickstart", &job])
+        .status();
+    let at = format!("127.0.0.1:{}", andrei_os::config::DEFAULT_PORT);
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(&at).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Command::new("/usr/bin/open")
+        .arg(format!("http://{at}"))
+        .status()?;
+    Ok(())
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {

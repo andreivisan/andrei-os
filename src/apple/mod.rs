@@ -7,7 +7,46 @@ pub mod notify;
 pub mod reminders;
 pub mod writeback;
 
+use std::io::ErrorKind;
+use std::path::Path;
+
 use sqlx::{Row, SqlitePool};
+
+/// macOS keeps this program from reading Apple's data.
+#[derive(Debug, thiserror::Error)]
+#[error("no Full Disk Access")]
+pub struct NoAccess;
+
+/// Tells a missing permission from a broken database: SQLite reports both as
+/// "unable to open database file".
+pub fn check_access(path: &Path) -> Result<(), NoAccess> {
+    let opened = if path.is_dir() {
+        std::fs::read_dir(path).map(drop)
+    } else {
+        std::fs::File::open(path).map(drop)
+    };
+    match opened {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Err(NoAccess),
+        _ => Ok(()),
+    }
+}
+
+/// Which program macOS wants the permission for, and how to give it.
+pub fn how_to_allow() -> &'static str {
+    let by_launchd = std::os::unix::process::parent_id() == 1;
+    let in_app = std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/"));
+    match (by_launchd, in_app) {
+        (true, true) => {
+            "Switch on AndreiOS in the list. If it is not there, press + and choose AndreiOS in the Applications folder of your home folder. Then restart it: launchctl kickstart -k gui/$(id -u)/com.andreios.server"
+        }
+        (true, false) => {
+            "Run deploy/install.sh once. It installs AndreiOS as an app that macOS recognises again after every update."
+        }
+        (false, _) => {
+            "Switch on the terminal app you started AndreiOS from, then quit and reopen that app."
+        }
+    }
+}
 
 /// Resolve a Core Data entity number by name (Z_ENT values differ between
 /// machines and macOS versions, so never hardcode them).

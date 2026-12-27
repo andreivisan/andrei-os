@@ -251,18 +251,22 @@ prepares the GPU code for it.
 ### Run it in the background (launchd)
 
 ```sh
-cargo build --release && install -m 755 target/release/andrei-os ~/.cargo/bin/
-sed "s/YOUR_USER/$USER/g" deploy/com.andreios.server.plist > ~/Library/LaunchAgents/com.andreios.server.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.andreios.server.plist
+./deploy/install.sh    # again after every change of the code
 ```
 
-Then add `~/.cargo/bin/andrei-os` to **Full Disk Access** (launchd processes
-don't inherit your terminal's permission) and restart it:
-`launchctl kickstart -k gui/$(id -u)/com.andreios.server`.
+It builds AndreiOS, installs it as `~/Applications/AndreiOS.app`, starts it on
+port 4000 and at every login, and links `~/.cargo/bin/andrei-os` to it. Opening
+the app shows the background copy in the browser.
 
-The binary is ad-hoc signed, so macOS pins the grant to that exact build:
-**after every reinstall, remove and re-add it in Full Disk Access**, then
-restart it as above. Logs: `~/Library/Logs/AndreiOS.log`.
+The first time, it opens **Full Disk Access** in System Settings for you to add
+AndreiOS (launchd processes don't inherit your terminal's permission). That
+holds for later builds too: macOS remembers the app's identifier and your
+signing certificate (Xcode → Settings → Accounts → Manage Certificates → Apple
+Development), not the build. A build signed without it, such as a plain
+`cargo install`, has no access.
+
+Restart it with `launchctl kickstart -k gui/$(id -u)/com.andreios.server`. Logs:
+`~/Library/Logs/AndreiOS.log`.
 The **Sync log** page in the app shows which sources are readable.
 
 ## Security
