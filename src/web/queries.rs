@@ -8,6 +8,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::model::area_label;
 use crate::service::boards::Label;
+use crate::service::focus;
 use crate::time::weekday_name;
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +42,8 @@ pub struct TaskView {
     pub comments: i64,
     pub files: i64,
     pub cover: Option<Cover>,
+    /// Seconds spent on it, without the session that is going on.
+    pub spent: i64,
     /// Focus sessions: finished, and how many it should take.
     pub focused: i64,
     pub pomodoros: Option<i64>,
@@ -56,13 +59,19 @@ pub struct Cover {
 }
 
 impl TaskView {
-    /// "2/4", "2", or nothing.
-    pub fn focus_label(&self) -> String {
-        match (self.focused, self.pomodoros) {
-            (n, Some(of)) => format!("{n}/{of}"),
-            (0, None) => String::new(),
-            (n, None) => n.to_string(),
+    /// "1 h 12 min · 2/4", either half, or nothing.
+    pub fn spent_label(&self) -> String {
+        match (self.spent, self.plan_label()) {
+            (0, plan) => plan,
+            (s, plan) if plan.is_empty() => focus::spent(s),
+            (s, plan) => format!("{} · {plan}", focus::spent(s)),
         }
+    }
+    /// "2/4" when sessions are planned.
+    pub fn plan_label(&self) -> String {
+        self.pomodoros
+            .map(|of| format!("{}/{of}", self.focused))
+            .unwrap_or_default()
     }
     /// "3", "0.5"
     pub fn points_label(&self) -> String {
@@ -130,7 +139,8 @@ pub async fn tasks(
                 (SELECT count(*) FROM task_files f WHERE f.task_id = t.id AND f.removed_at IS NULL) AS files,
                 (SELECT f.hash || ' ' || f.width || ' ' || f.height FROM task_files f
                   WHERE f.task_id = t.id AND f.cover AND f.removed_at IS NULL LIMIT 1) AS cover,
-                (SELECT count(*) FROM focus_log l WHERE l.task_id = t.id AND l.finished) AS focused
+                (SELECT count(*) FROM focus_log l WHERE l.task_id = t.id AND l.finished) AS focused,
+                (SELECT COALESCE(sum(l.seconds), 0) FROM focus_log l WHERE l.task_id = t.id) AS spent
            FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
           WHERE t.deleted_at IS NULL",
     );
@@ -253,6 +263,7 @@ pub async fn tasks(
                     .get::<Option<String>, _>("cover")
                     .as_deref()
                     .and_then(unpack_cover),
+                spent: r.get("spent"),
                 focused: r.get("focused"),
                 pomodoros: r.get("pomodoros"),
                 completed_at: r.get("completed_at"),

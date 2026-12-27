@@ -4,7 +4,7 @@
 // ------------------------------------------------------------------ card editor
 const taskForm = $('[data-task-form]');
 const taskDialog = $('#task-dialog');
-const card = { id: null, board: null, changed: false, pending: new Map(), timer: 0, saving: Promise.resolve() };
+const card = { id: null, board: null, changed: false, spent: 0, pending: new Map(), timer: 0, saving: Promise.resolve() };
 const STATUS = [['todo', 'To do'], ['doing', 'Doing'], ['done', 'Done']];
 
 /** With an id: edit that task, every change saves itself. Without: a new one. */
@@ -24,7 +24,7 @@ async function openTask({ id = null, ...d } = {}) {
 
 async function loadCard() { fillCard(await api('GET', `/api/tasks/${card.id}`)); }
 
-function fillCard({ task: t, board = null, column, checklist = [], log = [], files = [], archived = false, created = '', focused = '' }) {
+function fillCard({ task: t, board = null, column, checklist = [], log = [], files = [], archived = false, created = '', spent = 0 }) {
   const f = taskForm.elements;
   card.board = board;
   card.archived = archived;
@@ -41,10 +41,10 @@ function fillCard({ task: t, board = null, column, checklist = [], log = [], fil
   f.blocked.value = t.blocked || '';
   f.pomodoros.value = t.pomodoros ?? '';
   $('[data-card-sessions]').textContent = t.focused || 0;
-  $('[data-card-focused]').textContent = focused || '';
+  card.spent = spent;
   card.files = files;
   showFiles();
-  showTimer(); // its button on this card
+  showTimer(); // its button and the time spent on this card
   const sprints = board?.sprints || [];
   f.sprint.replaceChildren(el('option', { value: '' }, 'None'), ...sprints.map((s) => el('option', { value: s.id }, s.name)));
   if (t.sprint_id && !sprints.some((s) => s.id === t.sprint_id)) { f.sprint.append(el('option', { value: t.sprint_id }, 'A finished one')); }

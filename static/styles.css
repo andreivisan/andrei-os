@@ -168,8 +168,10 @@ input[type=checkbox]:checked { border-color: var(--accent); background: var(--ac
 .row__focus { width: 28px; height: 28px; margin-right: -4px; opacity: 0; }
 .row:is(:hover, :focus-within) .row__focus, .is-focused .row__focus { opacity: 1; }
 .is-focused .row__focus { color: var(--accent); }
-.row__sessions { display: inline-flex; align-items: center; gap: 4px; }
-.row__sessions .i, .row__focus .i, .task-card__focus .i { width: 15px; height: 15px; }
+.spent { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.spent:empty { display: none; }
+.row > .spent { font-size: 12.5px; color: var(--ink-3); }
+.row > .spent .i, .row__focus .i, .task-card__focus .i { width: 15px; height: 15px; }
 .row__ctx { max-width: 32%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task.is-done .row__text { color: var(--ink-3); text-decoration: line-through; }
 .add-row input[name=title] { width: 100%; min-height: 40px; padding: 0 0 0 29px; background: none; border-radius: 0; }
@@ -257,13 +259,13 @@ select[name=month].glass-field { font-weight: 600; color: var(--accent); }
 .meter { display: block; height: 6px; border-radius: 3px; background: color-mix(in srgb, var(--c, var(--accent)) 18%, transparent); overflow: hidden; }
 .meter > span { display: block; height: 100%; border-radius: 3px; background: var(--c, var(--accent)); }
 .sprint-strip .meter { width: 90px; }
-.board { flex: 1; min-height: 0; display: flex; align-items: flex-start; gap: 12px; padding: 0 32px 20px; overflow: auto hidden; scrollbar-width: thin; scrollbar-color: var(--glass) transparent; }
+.board { flex: 1; min-height: 0; display: flex; align-items: flex-start; gap: 12px; margin-top: -6px; padding: 6px 32px 20px; scroll-padding-inline: 32px; overflow: auto hidden; scrollbar-width: thin; scrollbar-color: var(--glass) transparent; }
 .board > * { flex: 1 0 264px; max-width: 360px; }
 .column { display: flex; flex-direction: column; max-height: 100%; border-radius: var(--radius); background: light-dark(rgb(250 249 251 / .8), rgb(31 36 54 / .8)); box-shadow: var(--float); }
 .column.is-dragging, .task-card.is-dragging, .plan-row.is-dragging { opacity: .4; }
 .column__head { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 4px 6px 0 15px; cursor: grab; }
 .column__head .label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.column__cards { flex: 0 1 auto; display: flex; flex-direction: column; gap: 8px; min-height: 40px; padding: 4px 9px 8px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.column__cards { flex: 0 1 auto; display: flex; flex-direction: column; gap: 8px; min-height: 40px; padding: 4px 9px 8px; scroll-padding-block: 6px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .column__cards.is-over { background: var(--accent-soft); }
 .column .add-row { flex: none; margin: 0 9px 5px; }
 .task-card { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 10px 13px; border-radius: 11px; background: light-dark(#fff, #2d3247); box-shadow: 0 1px 2px var(--shadow); cursor: grab; overflow-wrap: anywhere; transition: box-shadow .12s; }
@@ -287,7 +289,7 @@ select[name=month].glass-field { font-weight: 600; color: var(--accent); }
 .takes-files.canvas { outline: 3px solid var(--accent); outline-offset: -3px; }
 .takes-files .card-form { box-shadow: inset 0 0 0 3px var(--accent); border-radius: 18px; }
 .card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 11px; font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
-.card-meta:not(:has(*)) { display: none; }
+.card-meta:not(:has(> :not(:empty))) { display: none; }
 .card-meta > span { display: inline-flex; align-items: center; gap: 4px; }
 .card-meta .i, .blocked .i { width: 14px; height: 14px; }
 .points { margin-left: auto; min-width: 22px; padding: 0 6px; border-radius: 6px; background: var(--field); justify-content: center; font-weight: 600; color: var(--ink-2); }
@@ -557,10 +559,10 @@ dialog { color: var(--ink); }
 .viewer__prev, .viewer__next { position: absolute; top: 50%; left: 16px; }
 .viewer__next { left: auto; right: 16px; }
 .focus-row { display: flex; align-items: center; gap: 10px; }
-.focus-row .btn { gap: 7px; min-width: 96px; padding: 0 12px; }
+.focus-row .btn { gap: 7px; min-width: 88px; padding: 0 12px; }
 .focus-row .btn .i { width: 15px; height: 15px; fill: currentColor; }
-.focus-row label { display: flex; align-items: center; gap: 6px; margin-left: auto; white-space: nowrap; font-size: 13px; }
-.focus-row input { width: 46px; padding: 0 4px; text-align: center; font-size: 14px; color: var(--ink); }
+.focus-row label { display: flex; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; font-size: 13px; }
+.focus-row input { width: 34px; padding: 0 2px; text-align: center; font-size: 14px; color: var(--ink); }
 .card-form__side .focus-row .btn--primary { background: var(--accent); }
 .checklist, .activity { display: flex; flex-direction: column; }
 .check { display: flex; align-items: center; gap: 9px; }
@@ -639,6 +641,8 @@ dialog { color: var(--ink); }
 .timer__task:hover { background: var(--hover); }
 .timer__task.is-empty { font-weight: 400; color: var(--accent); }
 .timer__for .ghost { width: 28px; height: 28px; }
+.timer__spent { margin: -13px 0 0; font-size: 13px; text-align: center; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.timer__spent:empty { display: none; }
 .timer__week { padding-top: 14px; border-top: 1px solid var(--line); font-size: 13px; color: var(--ink-2); }
 .timer__week b { color: var(--ink); }
 .week { display: flex; gap: 6px; margin-top: 10px; }

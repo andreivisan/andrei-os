@@ -1,0 +1,1 @@
+<span class="spent" data-spent="{{ t.plan_label() }}" title="Time spent{% if t.pomodoros.is_some() %}, and sessions finished of those planned{% endif %}">{% if !t.spent_label().is_empty() %}<svg class="i"><use href="#i-timer"/></svg>{{ t.spent_label() }}{% endif %}</span>

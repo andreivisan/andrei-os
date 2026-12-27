@@ -11,7 +11,7 @@
     {% if t.checks > 0 %}<span title="Checklist"><svg class="i"><use href="#i-check"/></svg>{{ t.checks_done }}/{{ t.checks }}</span>{% endif %}
     {% if t.comments > 0 %}<span title="Comments"><svg class="i"><use href="#i-comment"/></svg>{{ t.comments }}</span>{% endif %}
     {% if t.files > 0 %}<span title="Files"><svg class="i"><use href="#i-clip"/></svg>{{ t.files }}</span>{% endif %}
-    {% if !t.focus_label().is_empty() %}<span title="Focus sessions"><svg class="i"><use href="#i-timer"/></svg>{{ t.focus_label() }}</span>{% endif %}
+    {% include "spent.html" %}
     {% if t.points.is_some() %}<span class="points" title="Points">{{ t.points_label() }}</span>{% endif %}
   </span>
   {% if t.status != "done" %}<button type="button" class="ghost task-card__focus" data-focus-start tabindex="-1" aria-label="Focus on {{ t.title }}" title="Focus on this (F)"><svg class="i"><use href="#i-play"/></svg></button>{% endif %}

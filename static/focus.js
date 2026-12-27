@@ -10,20 +10,32 @@ let ticking = 0;
 let asked = false; // the server has been told that time is up
 
 function setTimer(t) {
-  if (t.at < timer.at) { return; } // from a page fetched before the last change
+  if (t.at < timer.at) { showTimer(); return; } // from a page fetched before the last change
   const was = timer;
+  if (was.phase && was.task && was.task.id === card.id) { card.spent = spentNow(); }
   timer = { ...timer, ...t };
   asked = false;
   showTimer();
   if (was.running && was.phase !== t.phase && was.at + was.left <= t.at) { rang(was.phase); }
+  // time has gone into the log, maybe from the widget or another window
+  if (was.phase === 'focus' && was.task && (t.phase !== 'focus' || t.task?.id !== was.task.id)) { refresh({ background: true }); }
 }
 /** A phase has ended by itself. */
 function rang(phase) {
   if (phase !== 'focus') { toast('The break is over', { action: 'Start', run: () => timerDo({ action: 'resume' }) }); return; }
   toast(`Done. Take ${Math.round(timer.length / 60000)} minutes off.`);
-  refresh({ background: true }); // the task has one more
 }
 const timeLeft = () => (timer.running ? Math.max(0, timer.at + timer.left - Date.now()) : timer.left);
+/** Seconds ever spent on the timer's task, this session included. */
+function spentNow() {
+  const since = timer.running && timer.phase === 'focus' ? Math.min(Date.now() - timer.at, timer.left) : 0;
+  return Math.floor(((timer.spent || 0) + Math.max(0, since)) / 1000);
+}
+/** "40 s", "45 min", "3 h 20 min", as `focus::spent` on the server. */
+function duration(s) {
+  const m = Math.floor(s / 60);
+  return s && !m ? `${s} s` : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`;
+}
 /** "24:59"; rounded up, so it starts on 25:00 and ends when it shows 0:00. */
 function clock(ms) { const s = Math.ceil(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; }
 
@@ -51,7 +63,25 @@ function showTimer() {
   const current = !phase ? -1 : rest ? full - 1 : full;
   $('[data-timer-dots]').replaceChildren(...Array.from({ length: every }, (_, i) => el('i', { class: i === current ? 'is-now' : i < full ? 'is-done' : '' })));
   markFocused();
+  spentShown = null;
   tick();
+}
+/** The time spent on the timer's task, wherever it is on the page, on the open
+ *  card and in the panel. The server counts what is in the log; the session that
+ *  is going on is added here. */
+let spentShown = null;
+function showSpent() {
+  const id = timer.phase && timer.task?.id;
+  const time = id ? duration(spentNow()) : '';
+  if (time === spentShown) { return; }
+  spentShown = time;
+  $('[data-timer-spent]').textContent = time && `${time} on this task`;
+  $('[data-card-spent]').textContent = (id && id === card.id ? time : duration(card.spent)).replace(/^0 min$/, 'Nothing yet');
+  if (!id || time === '0 min') { return; }
+  $$(`.canvas [data-task-id="${id}"] [data-spent]`).forEach((n) => {
+    const text = [time, n.dataset.spent].filter(Boolean).join(' · ');
+    if (n.textContent !== text) { n.replaceChildren(icon('timer'), text); }
+  });
 }
 /** The task being worked on, wherever it is on the page, and the open card's button. */
 function markFocused() {
@@ -73,6 +103,7 @@ function tick() {
   timerPill.style.setProperty('--part', part.toFixed(4));
   timerPanel.style.setProperty('--part', part.toFixed(4));
   $$('[data-timer-left]').forEach((n) => { const v = n.closest('.timer-pill') && !timer.phase ? '' : text; if (n.textContent !== v) { n.textContent = v; } });
+  showSpent();
   const prefix = timer.running ? `${text} ` : '';
   if (prefix !== titlePrefix) { setTitle(pageTitle, prefix); }
   if (!timer.running) { return; }
@@ -127,7 +158,7 @@ on('click', '[data-timer-main]', () => {
   if (!phase) { timerDo({ action: 'start', task_id: task?.id ?? null }); return; }
   timerDo(phase !== 'focus' ? { action: 'start', task_id: task?.id ?? null } : { action: running ? 'pause' : 'resume' });
 });
-on('click', '[data-timer-stop]', async () => { if (await timerDo({ action: 'stop' })) { refresh({ background: true }); } });
+on('click', '[data-timer-stop]', () => timerDo({ action: 'stop' }));
 on('click', '[data-timer-open]', () => { timerPanel.hidePopover(); openTask({ id: timer.task.id }); });
 on('click', '[data-timer-choose]', () => {
   timerPanel.hidePopover();
@@ -141,18 +172,17 @@ function openTimer() { timerPanel.showPopover(); }
 timerPanel.addEventListener('beforetoggle', (e) => { if (e.newState === 'open') { loadTimer(); } });
 
 // ---- the last seven days
-const minutes = (s) => { const m = Math.round(s / 60); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`; };
 function showWeek() {
   const { week = [] } = timer;
   if (!week.length) { return; }
   const top = Math.max(...week.map((d) => d.seconds), 1);
   const today = week.at(-1);
   $('[data-timer-week]').replaceChildren(
-    el('p', {}, el('b', {}, today.seconds ? minutes(today.seconds) : 'Nothing yet'), ' today', today.finished ? `, ${today.finished} session${today.finished > 1 ? 's' : ''}` : ''),
+    el('p', {}, el('b', {}, today.seconds ? duration(today.seconds) : 'Nothing yet'), ' today', today.finished ? `, ${today.finished} session${today.finished > 1 ? 's' : ''}` : ''),
     el('div', { class: 'week' }, ...week.map((d, i) => el('span', {
       class: `week__day${i === 6 ? ' is-today' : ''}`, tabindex: 0, role: 'img',
-      'aria-label': `${new Date(`${d.day}T12:00`).toLocaleDateString('en', { weekday: 'long' })}: ${minutes(d.seconds)}`,
-      'data-value': d.seconds ? minutes(d.seconds) : 'none',
+      'aria-label': `${new Date(`${d.day}T12:00`).toLocaleDateString('en', { weekday: 'long' })}: ${duration(d.seconds)}`,
+      'data-value': d.seconds ? duration(d.seconds) : 'none',
     }, el('i', { style: `height:${d.seconds ? Math.max(6, d.seconds / top * 100) : 0}%` }), el('small', {}, new Date(`${d.day}T12:00`).toLocaleDateString('en', { weekday: 'narrow' }))))));
 }
 

@@ -106,8 +106,10 @@ beside the assistant.
   point at it for the cross (hide until you have been back in AndreiOS) and stop.
   It never takes the keyboard from what you are doing. Switch it off under
   "Settings". Needs macOS 26 or later.
-- A card shows its finished sessions, "2/4" if you planned four. Stopping early
-  logs the time (from one minute on), but not as a finished session.
+- **Time per task**: every second on a task counts, also when you stop early and
+  start again later. Its card, its row and the open card show the total, "1 h
+  12 min", and "2/4" after it if you planned four sessions. Choosing another task
+  in the middle of a session leaves the time so far with the first one.
 
 If no banner appears, allow notifications for Script Editor in System Settings →
 Notifications: macOS sends it in that name.

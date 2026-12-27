@@ -13,9 +13,6 @@ use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use super::{invalid, missing};
 use crate::time::iso_utc;
 
-/// Stopped sooner than this it was a slip, not work.
-const WORTH_LOGGING: i64 = 60_000;
-
 /// Lengths in minutes.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -78,6 +75,8 @@ struct Row {
     length_ms: i64,
     elapsed_ms: i64,
     running_since: Option<i64>,
+    /// Of the time elapsed, what is in the log already, for another task.
+    logged_ms: i64,
 }
 
 impl Row {
@@ -85,6 +84,15 @@ impl Row {
         // the clock can be set back
         let running = self.running_since.map_or(0, |s| (now - s).max(0));
         (self.elapsed_ms + running).min(self.length_ms)
+    }
+
+    /// Spent on the task in this session, and not in the log yet.
+    fn unlogged(&self, now: i64) -> i64 {
+        if self.phase == "focus" {
+            self.elapsed(now) - self.logged_ms
+        } else {
+            0
+        }
     }
 }
 
@@ -99,6 +107,8 @@ pub struct Timer {
     pub length: i64,
     pub left: i64,
     pub task: Option<TaskRef>,
+    /// Ever spent on that task, in ms, this session included.
+    pub spent: i64,
     /// Sessions finished today.
     pub done: i64,
     pub settings: Settings,
@@ -182,7 +192,7 @@ async fn finished_on(conn: &mut SqliteConnection, tz: Tz, day: NaiveDate) -> any
 
 async fn row(conn: &mut SqliteConnection) -> anyhow::Result<Option<Row>> {
     Ok(sqlx::query_as(
-        "SELECT task_id, phase, length_ms, elapsed_ms, running_since FROM focus_timer",
+        "SELECT task_id, phase, length_ms, elapsed_ms, running_since, logged_ms FROM focus_timer",
     )
     .fetch_optional(conn)
     .await?)
@@ -190,27 +200,29 @@ async fn row(conn: &mut SqliteConnection) -> anyhow::Result<Option<Row>> {
 
 async fn save(conn: &mut SqliteConnection, r: &Row) -> anyhow::Result<()> {
     sqlx::query(
-        "INSERT OR REPLACE INTO focus_timer (id, task_id, phase, length_ms, elapsed_ms, running_since) VALUES (1,?,?,?,?,?)",
+        "INSERT OR REPLACE INTO focus_timer (id, task_id, phase, length_ms, elapsed_ms, running_since, logged_ms) VALUES (1,?,?,?,?,?,?)",
     )
     .bind(r.task_id)
     .bind(&r.phase)
     .bind(r.length_ms)
     .bind(r.elapsed_ms)
     .bind(r.running_since)
+    .bind(r.logged_ms)
     .execute(conn)
     .await?;
     Ok(())
 }
 
+/// Every second counts: the time per task is the sum of these.
 async fn log(conn: &mut SqliteConnection, r: &Row, now: i64, finished: bool) -> anyhow::Result<()> {
-    let ms = r.elapsed(now);
-    if r.phase != "focus" || (!finished && ms < WORTH_LOGGING) {
+    let seconds = r.unlogged(now) / 1000;
+    if r.phase != "focus" || (!finished && seconds == 0) {
         return Ok(());
     }
     sqlx::query("INSERT INTO focus_log (task_id, ended_at, seconds, finished) VALUES (?,?,?,?)")
         .bind(r.task_id)
         .bind(iso_utc(at(now)))
-        .bind(ms / 1000)
+        .bind(seconds)
         .bind(finished)
         .execute(conn)
         .await?;
@@ -242,6 +254,7 @@ async fn advance(conn: &mut SqliteConnection, tz: Tz, now: i64) -> anyhow::Resul
             length_ms: s.length_ms("focus"),
             elapsed_ms: 0,
             running_since: None,
+            logged_ms: 0,
         };
         if r.phase == "focus" {
             log(conn, &r, end, true).await?;
@@ -302,6 +315,7 @@ pub async fn act(pool: &SqlitePool, tz: Tz, now: i64, a: Action) -> anyhow::Resu
             length_ms,
             elapsed_ms: 0,
             running_since: Some(now),
+            logged_ms: 0,
         };
         save(tx, &r).await
     };
@@ -334,7 +348,16 @@ pub async fn act(pool: &SqlitePool, tz: Tz, now: i64, a: Action) -> anyhow::Resu
                 .execute(&mut *tx)
                 .await?;
         }
-        (Action::Assign { task_id }, Some(r)) => save(&mut tx, &Row { task_id, ..r }).await?,
+        // The countdown goes on, but what was spent on the task before stays
+        // with it. Time without a task goes to the one that is chosen now.
+        (Action::Assign { task_id }, Some(mut r)) if task_id != r.task_id => {
+            if r.task_id.is_some() {
+                log(&mut tx, &r, now, false).await?;
+                r.logged_ms += r.unlogged(now);
+            }
+            r.task_id = task_id;
+            save(&mut tx, &r).await?;
+        }
         // paused twice, stopped when nothing runs: already so
         _ => {}
     }
@@ -353,35 +376,54 @@ pub async fn timer(pool: &SqlitePool, tz: Tz, now: i64) -> anyhow::Result<Timer>
         Option<String>,
         Option<String>,
         i64,
+        Option<i64>,
+        i64,
     );
     let today = at(now).with_timezone(&tz).date_naive();
-    let (phase, length, elapsed, since, task_id, title, set, done): Found = sqlx::query_as(
-        "SELECT f.phase, f.length_ms, f.elapsed_ms, f.running_since, t.id, t.title,
+    let (phase, length, elapsed, since, task_id, title, set, done, logged, before): Found =
+        sqlx::query_as(
+            "SELECT f.phase, f.length_ms, f.elapsed_ms, f.running_since, t.id, t.title,
                 (SELECT value FROM settings WHERE key = 'focus'),
-                (SELECT count(*) FROM focus_log WHERE finished AND ended_at >= ?)
+                (SELECT count(*) FROM focus_log WHERE finished AND ended_at >= ?),
+                f.logged_ms,
+                (SELECT COALESCE(sum(seconds), 0) FROM focus_log WHERE task_id = t.id)
            FROM (SELECT 1) LEFT JOIN focus_timer f LEFT JOIN tasks t ON t.id = f.task_id",
-    )
-    .bind(midnight(tz, today))
-    .fetch_one(pool)
-    .await?;
+        )
+        .bind(midnight(tz, today))
+        .fetch_one(pool)
+        .await?;
     let settings = parse(set.as_deref());
     let r = Row {
         task_id,
         length_ms: length.unwrap_or(settings.length_ms("focus")),
         elapsed_ms: elapsed.unwrap_or(0),
         running_since: since,
-        phase: String::new(),
+        phase: phase.clone().unwrap_or_default(),
+        logged_ms: logged.unwrap_or(0),
     };
     Ok(Timer {
         at: now,
         running: since.is_some(),
         length: r.length_ms,
         left: r.length_ms - r.elapsed(now),
+        spent: task_id.map_or(0, |_| before * 1000 + r.unlogged(now)),
         task: task_id.zip(title).map(|(id, title)| TaskRef { id, title }),
         phase,
         done,
         settings,
     })
+}
+
+/// Seconds ever spent on a task, with the session that is going on.
+pub async fn spent_on(pool: &SqlitePool, task: i64, now: i64) -> anyhow::Result<i64> {
+    let mut conn = pool.acquire().await?;
+    let logged: i64 =
+        sqlx::query_scalar("SELECT COALESCE(sum(seconds), 0) FROM focus_log WHERE task_id = ?")
+            .bind(task)
+            .fetch_one(&mut *conn)
+            .await?;
+    let current = row(&mut conn).await?.filter(|r| r.task_id == Some(task));
+    Ok(logged + current.map_or(0, |r| r.unlogged(now) / 1000))
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -420,9 +462,10 @@ pub async fn week(pool: &SqlitePool, tz: Tz, now: i64) -> anyhow::Result<Vec<Day
     Ok(days)
 }
 
-/// "45 min", "3 h 20 min"
+/// "40 s", "45 min", "3 h 20 min". The pages do the same (`duration`).
 pub fn spent(seconds: i64) -> String {
     match (seconds / 3600, seconds % 3600 / 60) {
+        (0, 0) if seconds > 0 => format!("{seconds} s"),
         (0, m) => format!("{m} min"),
         (h, 0) => format!("{h} h"),
         (h, m) => format!("{h} h {m} min"),
@@ -468,6 +511,15 @@ mod tests {
         async fn see(&self, min: i64) -> (String, bool, i64, i64) {
             let t = timer(&self.pool, TZ, self.t0 + min * MIN).await.unwrap();
             (t.phase.unwrap_or_default(), t.running, t.left / MIN, t.done)
+        }
+        async fn spent(&self, task: i64, min: i64) -> i64 {
+            let now = self.t0 + min * MIN;
+            let s = spent_on(&self.pool, task, now).await.unwrap();
+            let t = timer(&self.pool, TZ, now).await.unwrap();
+            if t.task.is_some_and(|t| t.id == task) {
+                assert_eq!(t.spent / 1000, s, "the timer and the card agree");
+            }
+            s / 60
         }
         async fn logged(&self) -> Vec<(Option<i64>, i64, bool)> {
             sqlx::query_as("SELECT task_id, seconds / 60, finished FROM focus_log ORDER BY id")
@@ -532,8 +584,8 @@ mod tests {
         let t = T::new().await;
         t.act(0, start(1)).await;
         t.act(7, start(2)).await;
-        t.act(7, start(1)).await; // a slip: not logged
-        t.act(8, Action::Assign { task_id: Some(2) }).await;
+        t.act(7, start(1)).await; // no time at all: not logged
+        t.act(7, Action::Assign { task_id: Some(2) }).await;
         assert_eq!(
             t.settle(32).await,
             Some(Rang::Focus {
@@ -544,6 +596,51 @@ mod tests {
         assert_eq!(t.logged().await, [(Some(1), 7, false), (Some(2), 25, true)]);
         let gone = act(&t.pool, TZ, t.t0, start(99)).await.unwrap_err();
         assert_eq!(gone.to_string(), "task not found");
+    }
+
+    #[tokio::test]
+    async fn time_adds_up_per_task() {
+        let t = T::new().await;
+        // seconds count, however often it is stopped
+        for n in 0..3 {
+            let at = t.t0 + n * MIN;
+            act(&t.pool, TZ, at, start(1)).await.unwrap();
+            act(&t.pool, TZ, at + 20_500, Action::Stop).await.unwrap();
+        }
+        assert_eq!(t.spent(1, 3).await, 1);
+        // on top of that, while it runs, while it is paused, and in the break
+        t.act(10, start(1)).await;
+        assert_eq!(t.spent(1, 15).await, 6);
+        t.act(20, Action::Pause).await;
+        assert_eq!(t.spent(1, 60).await, 11);
+        t.act(60, Action::Resume).await;
+        t.settle(75).await;
+        assert_eq!(t.spent(1, 77).await, 26);
+        assert_eq!(t.spent(2, 77).await, 0);
+    }
+
+    #[tokio::test]
+    async fn another_task_in_the_middle_of_a_session() {
+        let t = T::new().await;
+        t.act(0, Action::Start { task_id: None }).await;
+        t.act(5, Action::Assign { task_id: Some(1) }).await;
+        assert_eq!(t.spent(1, 5).await, 5, "it had no task before");
+        t.act(10, Action::Assign { task_id: Some(1) }).await; // the same: nothing changes
+        t.act(15, Action::Assign { task_id: Some(2) }).await;
+        assert_eq!((t.spent(1, 18).await, t.spent(2, 18).await), (15, 3));
+        assert_eq!(t.see(18).await, state("focus", true, 7, 0));
+        t.act(20, Action::Assign { task_id: Some(1) }).await;
+        assert_eq!((t.spent(1, 22).await, t.spent(2, 22).await), (17, 5));
+        t.settle(25).await;
+        assert_eq!((t.spent(1, 40).await, t.spent(2, 40).await), (20, 5));
+        assert_eq!(
+            t.logged().await,
+            [
+                (Some(1), 15, false),
+                (Some(2), 5, false),
+                (Some(1), 5, true)
+            ]
+        );
     }
 
     #[tokio::test]
@@ -604,8 +701,8 @@ mod tests {
     #[test]
     fn durations() {
         assert_eq!(
-            [spent(59), spent(1500), spent(3600), spent(12_000)],
-            ["0 min", "25 min", "1 h", "3 h 20 min"]
+            [0, 59, 1500, 3600, 12_000].map(spent),
+            ["0 min", "59 s", "25 min", "1 h", "3 h 20 min"]
         );
     }
 }

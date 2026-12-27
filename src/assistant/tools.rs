@@ -461,8 +461,11 @@ fn task_json(t: &TaskView) -> Value {
     if let Some(b) = &t.blocked {
         v["blocked_by"] = json!(b);
     }
-    if !t.focus_label().is_empty() {
-        v["focus_sessions"] = json!(t.focus_label());
+    if t.spent > 0 {
+        v["time_spent"] = json!(focus::spent(t.spent));
+    }
+    if t.pomodoros.is_some() {
+        v["focus_sessions"] = json!(t.plan_label());
     }
     if t.files > 0 {
         v["files"] = json!(t.files);
@@ -764,20 +767,18 @@ async fn dispatch(st: &AppState, name: &str, a: Args<'_>) -> anyhow::Result<Outc
             };
             let mut v = task_json(&t);
             v["archived"] = json!(archived);
-            let (created, completed, seconds): (String, Option<String>, i64) = sqlx::query_as(
-                "SELECT created_at, completed_at,
-                        (SELECT COALESCE(sum(seconds), 0) FROM focus_log WHERE task_id = tasks.id)
-                   FROM tasks WHERE id = ?",
-            )
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
+            let (created, completed): (String, Option<String>) =
+                sqlx::query_as("SELECT created_at, completed_at FROM tasks WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await?;
+            let seconds = focus::spent_on(pool, id, Utc::now().timestamp_millis()).await?;
             v["created"] = json!(when(&created));
             if t.status == "done" {
                 v["completed"] = json!(completed.as_deref().map(when));
             }
             if seconds > 0 {
-                v["time_focused"] = json!(focus::spent(seconds));
+                v["time_spent"] = json!(focus::spent(seconds));
             }
             let steps: Vec<(String, bool)> = sqlx::query_as(
                 "SELECT text, done FROM checklist_items WHERE task_id = ? ORDER BY id",
@@ -1713,7 +1714,7 @@ mod tests {
                 .unwrap()
                 .ends_with(": Ships on Friday")
         );
-        assert_eq!(t["time_focused"], "25 min");
+        assert_eq!(t["time_spent"], "25 min");
         let list = call("list_tasks", json!({ "view": "archived" }))
             .await
             .ok()

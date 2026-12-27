@@ -621,16 +621,14 @@ pub async fn card(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult 
         .iter()
         .map(|r| json!({ "id": r.get::<i64, _>("id"), "at": when(r.get("at")), "kind": r.get::<String, _>("kind"), "body": r.get::<String, _>("body") }))
         .collect();
-    let (created, focused): (String, i64) = sqlx::query_as(
-        "SELECT created_at, (SELECT COALESCE(sum(seconds), 0) FROM focus_log WHERE task_id = tasks.id) FROM tasks WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_one(&st.pool)
-    .await?;
+    let created: String = sqlx::query_scalar("SELECT created_at FROM tasks WHERE id = ?")
+        .bind(id)
+        .fetch_one(&st.pool)
+        .await?;
     Ok(Json(json!({
         "task": task, "archived": archived, "column": column, "board": board.map(|b| b.1),
         "checklist": checklist, "log": log, "created": when(created),
-        "files": files::list(&st.pool, id).await?, "focused": (focused > 0).then(|| focus::spent(focused)),
+        "files": files::list(&st.pool, id).await?, "spent": focus::spent_on(&st.pool, id, super::focus::now()).await?,
     })))
 }
 
