@@ -166,6 +166,18 @@ and add or rate library titles. Every change is
 listed in the chat with an **Undo**. Completing a Reminders task still completes
 it in Reminders. Conversations stay in `chat.db`.
 
+### Pictures
+
+Add photos or screenshots to a message with the picture button, by dropping them
+on the chat, or with `⌘V` in the message box: eight at most, iPhone HEIC included.
+Dropped on the bar on Home, they start a new chat. Then ask about them, or say
+what to do with what they show ("add these as tasks to HudAgents").
+
+The model has to be one that sees (in Ollama: with the *vision* capability); the
+app says so if it is not. The chat keeps an upright copy of 1280 pixels, without
+the place it was taken, in `chat.db`, and deletes it with the chat. For the
+original, put the picture on a card.
+
 ### Speaking
 
 Press `V` anywhere, or the microphone in the message box or on Home. Then:

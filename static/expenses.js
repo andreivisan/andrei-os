@@ -99,8 +99,8 @@ $('#import-dialog').addEventListener('close', () => { upload = null; importBody.
 on('click', '[data-expense-upload]', () => $('[data-expense-file]').click());
 on('change', '[data-expense-file]', (e, i) => { takeFile(i.files[0]); i.value = ''; });
 // drop a file anywhere on the page
-const hasFile = (e) => $('[data-expenses]') && e.dataTransfer?.types.includes('Files');
-document.addEventListener('dragover', (e) => { if (hasFile(e)) { e.preventDefault(); document.body.classList.add('is-dropping'); } });
+const hasFile = (e) => $('[data-expenses]') && !overAssistant(e) && e.dataTransfer?.types.includes('Files');
+document.addEventListener('dragover', (e) => { const here = Boolean(hasFile(e)); document.body.classList.toggle('is-dropping', here); if (here) { e.preventDefault(); } });
 document.addEventListener('dragleave', (e) => { if (!e.relatedTarget) { document.body.classList.remove('is-dropping'); } });
 document.addEventListener('drop', (e) => {
   document.body.classList.remove('is-dropping');

@@ -29,10 +29,10 @@ use crate::time::{today, weekday_name};
 use crate::web::AppState;
 use crate::web::queries::{self, TaskFilter, TaskView};
 
-/// Pictures shown to the model at once, and how big. Each takes about as much
-/// room as a page of text.
-const PICTURES: usize = 8;
-const PICTURE_SIDE: u32 = 1280;
+/// Pictures shown to the model at once, and how big. At this size it reads a page
+/// of small print without mistakes; a bigger one only takes longer.
+pub const PICTURES: usize = 8;
+pub const PICTURE_SIDE: u32 = 1280;
 /// How much of a text file on a card is read.
 const MAX_FILE_CHARS: usize = 12_000;
 

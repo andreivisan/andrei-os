@@ -38,8 +38,8 @@ pub struct Model {
     /// Can call tools, i.e. look things up and change them. None = unknown.
     pub tools: Option<bool>,
     pub thinking: bool,
-    /// Can look at pictures.
-    pub vision: bool,
+    /// Can look at pictures. None = unknown.
+    pub vision: Option<bool>,
     pub size_gb: Option<f64>,
     /// Already in memory, so the first answer comes quickly.
     pub loaded: bool,
@@ -114,7 +114,7 @@ async fn ollama_models(
                 server: server.to_string(),
                 tools: can("tools"),
                 thinking: can("thinking").unwrap_or(false),
-                vision: can("vision").unwrap_or(false),
+                vision: can("vision"),
                 size_gb: m["size"].as_f64().map(|b| (b / 1e8).round() / 10.0),
                 loaded: is_loaded(name),
                 base: base.to_string(),
@@ -142,7 +142,7 @@ async fn openai_models(
             server: server.to_string(),
             tools: None,
             thinking: false,
-            vision: false,
+            vision: None,
             size_gb: None,
             loaded: false,
             base: base.to_string(),

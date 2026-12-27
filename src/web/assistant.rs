@@ -13,8 +13,9 @@ use tokio::sync::mpsc;
 
 use super::AppState;
 use super::error::ApiError;
+use super::pages::IMMUTABLE;
 use crate::assistant::{self, Ask, store, tools};
-use crate::service::invalid;
+use crate::service::{files, invalid};
 
 type ApiResult = Result<Json<Value>, ApiError>;
 
@@ -41,6 +42,8 @@ pub struct Question {
     message: String,
     page: Option<String>,
     #[serde(default)]
+    pictures: Vec<i64>,
+    #[serde(default)]
     think: bool,
 }
 
@@ -50,13 +53,18 @@ pub async fn chat(
     State(st): State<AppState>,
     Json(q): Json<Question>,
 ) -> Result<Response, ApiError> {
-    if q.message.trim().is_empty() {
+    if q.message.trim().is_empty() && q.pictures.is_empty() {
         return Err(invalid("the message is empty").into());
+    }
+    if q.pictures.len() > tools::PICTURES {
+        let most = tools::PICTURES;
+        return Err(invalid(format!("{most} pictures at most in one message")).into());
     }
     let ask = Ask {
         conversation: q.conversation,
         message: q.message.trim().to_string(),
         page: q.page.map(|p| p.chars().take(200).collect()),
+        pictures: q.pictures,
         think: q.think,
     };
     let (tx, rx) = mpsc::unbounded_channel();
@@ -72,6 +80,34 @@ pub async fn chat(
         Body::from_stream(lines),
     )
         .into_response())
+}
+
+/// Bigger than any phone's photo.
+pub const MAX_PICTURE: usize = 60 * 1024 * 1024;
+
+/// A picture for the message being written, sent as soon as it is chosen: by
+/// the time the question is there, it is ready for the model.
+pub async fn add_picture(
+    State(st): State<AppState>,
+    bytes: Bytes,
+) -> Result<Json<store::Picture>, ApiError> {
+    let (jpeg, shape) = files::picture(&bytes, tools::PICTURE_SIDE).await?;
+    let kept = store::add_picture(&st.assistant.chats, &jpeg, shape).await?;
+    Ok(Json(kept))
+}
+
+pub async fn picture(
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<impl IntoResponse, ApiError> {
+    let jpeg = store::picture(&st.assistant.chats, id).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, IMMUTABLE),
+        ],
+        jpeg,
+    ))
 }
 
 /// The page starts to listen: be ready when it has something.

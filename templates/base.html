@@ -106,6 +106,7 @@
     </header>
     <div class="chat" data-chat aria-live="polite"></div>
     <form class="composer" data-composer>
+      <div class="tray" data-tray hidden></div>
       <textarea name="message" rows="1" placeholder="Ask, or tell it what to change…" aria-label="Message"></textarea>
       <div class="composer__row">
         <label class="think" hidden title="Slower, better at multi-step requests"><input type="checkbox" data-think>Think first</label>
@@ -114,6 +115,8 @@
           <canvas data-voice-bars aria-hidden="true"></canvas>
           <span class="voice__time" data-voice-time></span>
         </div>
+        <button type="button" class="ghost" data-picture-add aria-label="Add pictures" title="Add pictures, or drop or paste them"><svg class="i"><use href="#i-image"/></svg></button>
+        <input type="file" accept="image/*,.heic,.heif" multiple hidden data-picture-input>
         <button type="button" class="ghost" data-voice aria-label="Speak" title="Speak (V)"><svg class="i"><use href="#i-mic"/></svg><svg class="i i--stop"><use href="#i-stop"/></svg></button>
         <button type="submit" class="send" aria-label="Send"><svg class="i"><use href="#i-up"/></svg><svg class="i i--stop"><use href="#i-stop"/></svg></button>
       </div>

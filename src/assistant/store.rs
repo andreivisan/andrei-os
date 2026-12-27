@@ -1,13 +1,17 @@
 //! Conversations, in their own database (`Config::chat_db_path`).
 
+use std::collections::HashMap;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use serde_json::json;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, SqlitePool};
+use sqlx::{FromRow, Row, SqlitePool};
 
 use super::provider::{Msg, Role, ToolCall};
 use super::tools::{Outcome, Undo};
-use crate::service::missing;
+use crate::service::{invalid, missing};
 use crate::text::truncate_words;
 use crate::time::now_iso;
 
@@ -32,10 +36,27 @@ pub struct Step {
 #[derive(Debug, Serialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Item {
-    User { text: String },
-    Html { html: String },
+    User {
+        text: String,
+        pictures: Vec<Picture>,
+    },
+    Html {
+        html: String,
+    },
     Tool(Step),
 }
+
+/// A picture sent with a message. It is kept here as the model gets it, so it
+/// goes when the conversation does.
+#[derive(Debug, Clone, Serialize, FromRow, PartialEq)]
+pub struct Picture {
+    pub id: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// A picture takes about as much of the context window as this much text.
+pub const PICTURE_CHARS: usize = 3_600;
 
 #[derive(Default)]
 pub struct NewMessage<'a> {
@@ -43,23 +64,25 @@ pub struct NewMessage<'a> {
     content: &'a str,
     context: Option<&'a str>,
     tool_calls: Option<String>,
+    pictures: &'a [i64],
 }
 
 impl<'a> NewMessage<'a> {
-    pub fn user(content: &'a str, context: Option<&'a str>) -> Self {
+    pub fn user(content: &'a str, context: Option<&'a str>, pictures: &'a [i64]) -> Self {
         Self {
             role: "user",
             content,
             context,
-            tool_calls: None,
+            pictures,
+            ..Default::default()
         }
     }
     pub fn assistant(content: &'a str, calls: &[ToolCall]) -> Self {
         Self {
             role: "assistant",
             content,
-            context: None,
             tool_calls: (!calls.is_empty()).then(|| json!(calls).to_string()),
+            ..Default::default()
         }
     }
 }
@@ -119,15 +142,88 @@ pub async fn delete(pool: &SqlitePool, id: i64) -> anyhow::Result<()> {
 }
 
 pub async fn add(pool: &SqlitePool, conv: i64, m: NewMessage<'_>) -> anyhow::Result<()> {
-    sqlx::query("INSERT INTO messages (conversation_id, role, content, context, tool_calls) VALUES (?,?,?,?,?)")
+    let mut tx = crate::db::write(pool).await?;
+    let id: i64 = sqlx::query_scalar("INSERT INTO messages (conversation_id, role, content, context, tool_calls) VALUES (?,?,?,?,?) RETURNING id")
         .bind(conv)
         .bind(m.role)
         .bind(m.content)
         .bind(m.context)
         .bind(m.tool_calls)
-        .execute(pool)
+        .fetch_one(&mut *tx)
         .await?;
+    for picture in m.pictures {
+        sqlx::query("UPDATE pictures SET message_id = ? WHERE id = ? AND message_id IS NULL")
+            .bind(id)
+            .bind(picture)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
+}
+
+/// Keep a picture for the message that is being written.
+pub async fn add_picture(
+    pool: &SqlitePool,
+    jpeg: &[u8],
+    (width, height): (u32, u32),
+) -> anyhow::Result<Picture> {
+    // those that were never sent
+    sqlx::query(
+        "DELETE FROM pictures WHERE message_id IS NULL
+            AND created_at < strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 day')",
+    )
+    .execute(pool)
+    .await?;
+    Ok(sqlx::query_as(
+        "INSERT INTO pictures (width, height, jpeg) VALUES (?,?,?) RETURNING id, width, height",
+    )
+    .bind(width)
+    .bind(height)
+    .bind(jpeg)
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn picture(pool: &SqlitePool, id: i64) -> anyhow::Result<Vec<u8>> {
+    sqlx::query_scalar("SELECT jpeg FROM pictures WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| missing("picture"))
+}
+
+/// Before anything is saved: are they all here, and not in a message yet?
+pub async fn check_pictures(pool: &SqlitePool, ids: &[i64]) -> anyhow::Result<()> {
+    for id in ids {
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pictures WHERE id = ? AND message_id IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        if !ready {
+            return Err(invalid("a picture is no longer there, please add it again"));
+        }
+    }
+    Ok(())
+}
+
+/// The pictures of a conversation, by message.
+async fn pictures(pool: &SqlitePool, conv: i64) -> anyhow::Result<HashMap<i64, Vec<Picture>>> {
+    let rows = sqlx::query(
+        "SELECT p.id, p.width, p.height, p.message_id FROM pictures p
+           JOIN messages m ON m.id = p.message_id WHERE m.conversation_id = ? ORDER BY p.id",
+    )
+    .bind(conv)
+    .fetch_all(pool)
+    .await?;
+    let mut all: HashMap<i64, Vec<Picture>> = HashMap::new();
+    for r in &rows {
+        let of = all.entry(r.get("message_id")).or_default();
+        of.push(Picture::from_row(r)?);
+    }
+    Ok(all)
 }
 
 /// Record what a tool did. Returns the text for the model and the step to show.
@@ -184,15 +280,34 @@ async fn messages(pool: &SqlitePool, conv: i64) -> anyhow::Result<Vec<SqliteRow>
 }
 
 /// The conversation as the model sees it: the latest whole turns (a question
-/// with everything that followed) that fit into `budget` characters.
-pub async fn history(pool: &SqlitePool, conv: i64, budget: usize) -> anyhow::Result<Vec<Msg>> {
+/// with everything that followed) that fit into `budget` characters. A model
+/// that cannot `see` is told that there were pictures.
+pub async fn history(
+    pool: &SqlitePool,
+    conv: i64,
+    budget: usize,
+    see: bool,
+) -> anyhow::Result<Vec<Msg>> {
+    let mut pictures = pictures(pool, conv).await?;
     let mut turns: Vec<Vec<Msg>> = vec![];
+    let mut shown: Vec<Vec<Picture>> = vec![]; // with the question of each turn
     for r in messages(pool, conv).await? {
         let content: String = r.get("content");
         let undone = r.get::<i64, _>("undone") != 0;
         let msg = match r.get::<String, _>("role").as_str() {
             "user" => {
                 turns.push(vec![]);
+                let seen = pictures.remove(&r.get("id")).unwrap_or_default();
+                let content = if content.is_empty() {
+                    "What does this show?".into()
+                } else {
+                    content
+                };
+                let unseen = match seen.len() {
+                    n if n > 0 && !see => format!("{n} picture(s), which you cannot see. "),
+                    _ => String::new(),
+                };
+                shown.push(if see { seen } else { vec![] });
                 let page = r
                     .get::<Option<String>, _>("context")
                     .map(|page| format!("Open page: {page} "))
@@ -201,7 +316,7 @@ pub async fn history(pool: &SqlitePool, conv: i64, budget: usize) -> anyhow::Res
                 // whatever their instructions say.
                 Msg::new(
                     Role::User,
-                    format!("{content}\n\n({page}Answer in English.)"),
+                    format!("{content}\n\n({unseen}{page}Answer in English.)"),
                 )
             }
             "tool" => Msg {
@@ -230,12 +345,20 @@ pub async fn history(pool: &SqlitePool, conv: i64, budget: usize) -> anyhow::Res
     let mut left = budget;
     let mut from = turns.len().saturating_sub(1); // the new question always goes
     for (i, turn) in turns.iter().enumerate().rev() {
-        let size: usize = turn.iter().map(|m| m.content.len()).sum();
+        let said: usize = turn.iter().map(|m| m.content.len()).sum();
+        let size = said + shown[i].len() * PICTURE_CHARS;
         if size > left {
             break;
         }
         left -= size;
         from = i;
+    }
+    for (turn, pictures) in turns.iter_mut().zip(&shown).skip(from) {
+        for p in pictures {
+            turn[0]
+                .images
+                .push(STANDARD.encode(picture(pool, p.id).await?));
+        }
     }
     Ok(turns.drain(from..).flatten().collect())
 }
@@ -246,13 +369,17 @@ pub async fn items(
     conv: i64,
     html: impl Fn(&str) -> String,
 ) -> anyhow::Result<Vec<Item>> {
+    let mut pictures = pictures(pool, conv).await?;
     Ok(messages(pool, conv)
         .await?
         .iter()
         .filter_map(|r| {
             let content: String = r.get("content");
             match r.get::<String, _>("role").as_str() {
-                "user" => Some(Item::User { text: content }),
+                "user" => Some(Item::User {
+                    text: content,
+                    pictures: pictures.remove(&r.get("id")).unwrap_or_default(),
+                }),
                 "tool" => Some(Item::Tool(Step {
                     id: r.get("id"),
                     label: r.get("label"),
@@ -310,7 +437,7 @@ mod tests {
             arguments: json!({"id": 1}),
         };
         for q in ["one", "two"] {
-            add(&p, c.id, NewMessage::user(q, Some("Tasks (/tasks)")))
+            add(&p, c.id, NewMessage::user(q, Some("Tasks (/tasks)"), &[]))
                 .await
                 .unwrap();
             add(
@@ -332,14 +459,14 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(history(&p, c.id, 10_000).await.unwrap().len(), 8);
+        assert_eq!(history(&p, c.id, 10_000, true).await.unwrap().len(), 8);
         // too small for both turns: the old one goes completely, never half
-        let h = history(&p, c.id, 200).await.unwrap();
+        let h = history(&p, c.id, 200, true).await.unwrap();
         assert_eq!(h.len(), 4);
         assert!(h[0].content.starts_with("two\n"));
         assert_eq!(h[1].tool_calls, vec![call]);
         // even a turn that is too big is sent
-        assert_eq!(history(&p, c.id, 5).await.unwrap().len(), 4);
+        assert_eq!(history(&p, c.id, 5, true).await.unwrap().len(), 4);
 
         let shown = items(&p, c.id, str::to_string).await.unwrap();
         let Item::Tool(step) = &shown[1] else {
@@ -353,5 +480,69 @@ mod tests {
 
         delete(&p, c.id).await.unwrap();
         assert!(items(&p, c.id, str::to_string).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pictures_belong_to_one_message_and_go_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.db");
+        let p = crate::db::open_chat(&path).await.unwrap();
+        let c = open(&p, None, "Look").await.unwrap();
+        let a = add_picture(&p, b"one", (4, 3)).await.unwrap();
+        let b = add_picture(&p, b"two", (3, 4)).await.unwrap();
+        check_pictures(&p, &[a.id, b.id]).await.unwrap();
+        assert!(check_pictures(&p, &[99]).await.is_err());
+        let ids = [a.id, b.id];
+        add(&p, c.id, NewMessage::user("Look", None, &ids))
+            .await
+            .unwrap();
+        assert!(check_pictures(&p, &[a.id]).await.is_err(), "sent already");
+        add(&p, c.id, NewMessage::assistant("Two.", &[]))
+            .await
+            .unwrap();
+        let late = add_picture(&p, b"three", (1, 1)).await.unwrap();
+        add(&p, c.id, NewMessage::user("", None, &[late.id]))
+            .await
+            .unwrap();
+
+        let h = history(&p, c.id, 100_000, true).await.unwrap();
+        assert_eq!(
+            h[0].images,
+            [STANDARD.encode("one"), STANDARD.encode("two")]
+        );
+        assert!(h[2].content.starts_with("What does this show?"));
+        assert_eq!(h[2].images.len(), 1);
+        // the older turn no longer fits because of its pictures
+        let h = history(&p, c.id, PICTURE_CHARS * 2, true).await.unwrap();
+        assert_eq!((h.len(), h[0].images.len()), (1, 1));
+        let h = history(&p, c.id, PICTURE_CHARS * 2, false).await.unwrap();
+        assert!(h.iter().all(|m| m.images.is_empty()));
+        assert!(h[0].content.contains("2 picture(s), which you cannot see."));
+
+        let shown = items(&p, c.id, str::to_string).await.unwrap();
+        let Item::User { pictures, .. } = &shown[0] else {
+            panic!("{shown:?}")
+        };
+        assert_eq!(pictures, &[a.clone(), b]);
+
+        // opening it again changes nothing
+        p.close().await;
+        let p = crate::db::open_chat(&path).await.unwrap();
+        assert_eq!(picture(&p, a.id).await.unwrap(), b"one");
+        // never sent: gone the next day
+        let left = add_picture(&p, b"x", (1, 1)).await.unwrap();
+        sqlx::query("UPDATE pictures SET created_at = '2020-01-01T00:00:00Z'")
+            .execute(&p)
+            .await
+            .unwrap();
+        let new = add_picture(&p, b"y", (1, 1)).await.unwrap();
+        assert!(picture(&p, left.id).await.is_err());
+        assert!(picture(&p, a.id).await.is_ok(), "that one was sent");
+        delete(&p, c.id).await.unwrap();
+        let rest: Vec<i64> = sqlx::query_scalar("SELECT id FROM pictures")
+            .fetch_all(&p)
+            .await
+            .unwrap();
+        assert_eq!(rest, [new.id]);
     }
 }

@@ -2,6 +2,7 @@
 //! `<data>/files/<hash>`; a picture also gets a small preview, so a board never
 //! has to load the originals.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
@@ -265,19 +266,55 @@ async fn longest_side(from: &Path) -> anyhow::Result<u32> {
     Ok(longest)
 }
 
-/// Any picture macOS can read, as a JPEG no longer than `most` on a side.
+/// Any picture macOS can read, as a JPEG no longer than `most` on a side. For a
+/// model: it does not see the note that says how to turn a picture, so this one
+/// is upright by itself, and has no notes (such as where it was taken) at all.
 pub async fn as_jpeg(from: &Path, most: u32) -> anyhow::Result<Vec<u8>> {
+    let to = temporary();
+    shrink(from, &to.0, longest_side(from).await?.min(most)).await?;
+    let mut jpeg = tokio::fs::read(&to.0).await?;
+    // 2, 4, 5 and 7 are mirrored: no camera makes those
+    let turn = match exif(&jpeg).and_then(|part| exif_orientation(&jpeg[part][10..])) {
+        Some(3) => Some("180"),
+        Some(6) => Some("90"),
+        Some(8) => Some("270"),
+        _ => None,
+    };
+    if let Some(degrees) = turn {
+        let turned = temporary();
+        sips(&["-r", degrees], &to.0, Some(&turned.0)).await?;
+        jpeg = tokio::fs::read(&turned.0).await?;
+    }
+    while let Some(part) = exif(&jpeg) {
+        jpeg.drain(part);
+    }
+    Ok(jpeg)
+}
+
+/// The same for a picture that is not a file yet. Also its width and height.
+pub async fn picture(bytes: &[u8], most: u32) -> anyhow::Result<(Vec<u8>, (u32, u32))> {
+    let readable = sniff(bytes, "").starts_with("image/");
+    if !readable {
+        return Err(invalid("this is not a picture I can read"));
+    }
+    let from = temporary();
+    tokio::fs::write(&from.0, bytes).await?;
+    let jpeg = as_jpeg(&from.0, most).await.map_err(|e| {
+        tracing::warn!("a picture for the assistant: {e:#}");
+        invalid("this picture could not be read")
+    })?;
+    let shape = jpeg_shape(&jpeg).context("unreadable JPEG from sips")?;
+    Ok((jpeg, shape))
+}
+
+/// A name for a file that is gone again when this is dropped.
+fn temporary() -> Part {
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let to = std::env::temp_dir().join(format!(
+    Part(std::env::temp_dir().join(format!(
         "andrei-os-{}-{}.jpg",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let made = shrink(from, &to, longest_side(from).await?.min(most)).await;
-    let bytes = tokio::fs::read(&to).await;
-    let _ = tokio::fs::remove_file(&to).await;
-    made?;
-    Ok(bytes?)
+    )))
 }
 
 async fn shrink(from: &Path, to: &Path, longest: u32) -> anyhow::Result<()> {
@@ -314,25 +351,43 @@ async fn sips(args: &[&str], from: &Path, to: Option<&Path>) -> anyhow::Result<S
 /// Width and height of a JPEG as it is shown: a phone held upright stores the
 /// picture lying down, with a note (Exif orientation 5 to 8) to turn it.
 fn jpeg_shape(b: &[u8]) -> Option<(u32, u32)> {
-    let u16_at = |i: usize| Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]));
-    let mut turned = false;
+    let turned = exif(b)
+        .and_then(|part| exif_orientation(&b[part][10..]))
+        .is_some_and(|o| (5..=8).contains(&o));
+    // the frame headers; C4, C8 and CC are something else
+    let (_, frame) =
+        parts(b).find(|(m, _)| (0xC0..=0xCF).contains(m) && !matches!(m, 0xC4 | 0xC8 | 0xCC))?;
+    let frame = &b[frame];
+    let side = |i: usize| {
+        Some(u32::from(u16::from_be_bytes([
+            *frame.get(i)?,
+            *frame.get(i + 1)?,
+        ])))
+    };
+    let (h, w) = (side(5)?, side(7)?);
+    Some(if turned { (h, w) } else { (w, h) })
+}
+
+/// The parts of a JPEG before the picture itself: which kind, and where, with
+/// the four bytes that say so.
+fn parts(b: &[u8]) -> impl Iterator<Item = (u8, Range<usize>)> {
     let mut i = 2;
-    loop {
-        let (marker, len) = (*b.get(i + 1)?, usize::from(u16_at(i + 2)?));
-        let part = b.get(i + 4..i + 2 + len)?;
-        match marker {
-            0xE1 if part.starts_with(b"Exif\0\0") => {
-                turned = exif_orientation(&part[6..]).is_some_and(|o| (5..=8).contains(&o));
-            }
-            // the frame headers; C4, C8 and CC are something else
-            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
-                let (h, w) = (u32::from(u16_at(i + 5)?), u32::from(u16_at(i + 7)?));
-                return Some(if turned { (h, w) } else { (w, h) });
-            }
-            _ => {}
+    std::iter::from_fn(move || {
+        let head = b.get(i..i + 4)?;
+        let part = i..i + 2 + usize::from(u16::from_be_bytes([head[2], head[3]]));
+        // DA: from here on it is the picture
+        if head[0] != 0xFF || head[1] == 0xDA || part.end > b.len() || part.len() < 4 {
+            return None;
         }
-        i += 2 + len;
-    }
+        i = part.end;
+        Some((head[1], part))
+    })
+}
+
+fn exif(b: &[u8]) -> Option<Range<usize>> {
+    parts(b)
+        .find(|(m, part)| *m == 0xE1 && b[part.clone()][4..].starts_with(b"Exif\0\0"))
+        .map(|(_, part)| part)
 }
 
 fn exif_orientation(t: &[u8]) -> Option<u16> {
@@ -473,13 +528,13 @@ mod tests {
     #[test]
     fn upright_photos_are_measured_as_seen() {
         let frame = b"\xff\xc0\0\x0b\x08\x01\xe0\x02\xd0\x01\x01\x11\0"; // 720 x 480
-        let exif = |o: u8| {
+        let note = |o: u8| {
             let mut v =
                 b"\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
             v.extend([o, 0, 0, 0, 0, 0, 0]);
             v
         };
-        let jpeg = |o| [b"\xff\xd8".to_vec(), exif(o), frame.to_vec()].concat();
+        let jpeg = |o| [b"\xff\xd8".to_vec(), note(o), frame.to_vec()].concat();
         assert_eq!(jpeg_shape(&jpeg(1)), Some((720, 480)));
         assert_eq!(jpeg_shape(&jpeg(6)), Some((480, 720)));
         assert_eq!(
@@ -487,6 +542,23 @@ mod tests {
             Some((720, 480))
         );
         assert_eq!(jpeg_shape(b"\xff\xd8\xff"), None);
+        let part = exif(&jpeg(6)).unwrap();
+        let mut bare = jpeg(6);
+        bare.drain(part);
+        assert_eq!((exif(&bare), jpeg_shape(&bare)), (None, Some((720, 480))));
+        for cut in 0..jpeg(6).len() {
+            jpeg_shape(&jpeg(6)[..cut]); // damaged files must not panic
+        }
+    }
+
+    #[tokio::test]
+    async fn pictures_for_the_model() {
+        let (jpeg, shape) = picture(GIF, 1280).await.unwrap();
+        assert_eq!(shape, (2, 1), "never made bigger");
+        assert!(sniff(&jpeg, "") == "image/jpeg" && exif(&jpeg).is_none());
+        for bad in [&b"hello"[..], b"", b"%PDF-1.4", b"GIF89a but not really"] {
+            assert!(picture(bad, 1280).await.is_err());
+        }
     }
 
     #[test]

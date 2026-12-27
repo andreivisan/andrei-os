@@ -230,6 +230,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/assistant/models", get(assistant::models))
         .route("/api/assistant/model", put(assistant::choose_model))
         .route("/api/assistant/chat", post(assistant::chat))
+        .route(
+            "/api/assistant/pictures",
+            post(assistant::add_picture).layer(DefaultBodyLimit::max(assistant::MAX_PICTURE)),
+        )
+        .route("/api/assistant/pictures/{id}", get(assistant::picture))
         .route("/api/assistant/listen", post(assistant::listen))
         .route(
             "/api/assistant/voice",

@@ -20,7 +20,11 @@ pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
 /// be deleted without touching the second brain.
 pub async fn open_chat(path: &Path) -> anyhow::Result<SqlitePool> {
     let pool = connect(path).await?;
-    sqlx::migrate!("./migrations_chat").run(&pool).await?;
+    let mut migrator = sqlx::migrate!("./migrations_chat");
+    migrator.set_ignore_missing(true).run(&pool).await?;
+    sqlx::raw_sql(include_str!("../migrations_chat/pictures.sql"))
+        .execute(&pool)
+        .await?;
     Ok(pool)
 }
 

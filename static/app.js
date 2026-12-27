@@ -515,6 +515,7 @@ let conversation = Number(store.get('chat')) || null;
 let answering = null; // AbortController while an answer is being made
 let chatLoaded = false;
 let recording = null; // set by voice.js while you speak: { finish(send), cancel() }
+let attached = []; // pictures for the next message, see files.js
 
 const assistantOpen = () => document.body.classList.contains('assistant-open');
 function toggleAssistant(open = !assistantOpen(), focus = true) {
@@ -613,7 +614,11 @@ function stepNode(s) {
   }
   return node;
 }
-const itemNode = (i) => (i.t === 'user' ? el('div', { class: 'msg--user' }, i.text) : i.t === 'html' ? answerNode(i.html) : stepNode(i));
+function questionNode({ text, pictures = [] }) {
+  const said = text && el('div', { class: 'msg--user' }, text);
+  return pictures.length ? el('div', { class: 'asked' }, pictureRow(pictures), said || null) : said;
+}
+const itemNode = (i) => (i.t === 'user' ? questionNode(i) : i.t === 'html' ? answerNode(i.html) : stepNode(i));
 
 async function openChat(id) {
   answering?.abort();
@@ -663,7 +668,13 @@ composer.addEventListener('submit', (e) => {
   if (recording) { recording.finish(true); return; }
   if (answering) { answering.abort(); return; }
   const text = composer.elements.message.value.trim();
-  if (text) { composer.reset(); showThink(); send(text); }
+  if ((!text && !attached.length) || cannotSee()) { return; }
+  const pictures = attached;
+  attached = [];
+  showTray();
+  composer.reset();
+  showThink();
+  send(text, pictures);
 });
 composer.elements.message.addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' || e.shiftKey || e.isComposing) { return; }
@@ -671,13 +682,13 @@ composer.elements.message.addEventListener('keydown', (e) => {
   if (!answering) { composer.requestSubmit(); }
 });
 
-async function send(text) {
+async function send(text, pictures = []) {
   if (answering) { return; }
   const mine = answering = new AbortController();
   const think = thinkBox.checked;
   composer.classList.add('is-answering');
   $('.welcome', chat)?.remove();
-  put(itemNode({ t: 'user', text }));
+  put(itemNode({ t: 'user', text, pictures }));
   chat.scrollTop = chat.scrollHeight;
   const status = put(el('div', { class: 'status' }, 'Thinking…'));
   let answer = null;
@@ -716,10 +727,13 @@ async function send(text) {
   };
 
   try {
+    // on their way since they were added, so mostly there by now
+    const seen = await Promise.all(pictures.map((p) => p.sent));
+    mine.signal.throwIfAborted();
     const r = await fetch('/api/assistant/chat', {
       method: 'POST', signal: mine.signal,
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
-      body: JSON.stringify({ conversation, message: text, think, page: `${pageTitle.replace(/ — AndreiOS$/, '')} (${here})` }),
+      body: JSON.stringify({ conversation, message: text, pictures: seen.map((p) => p.id), think, page: `${pageTitle.replace(/ — AndreiOS$/, '')} (${here})` }),
     });
     if (!r.ok) { throw new Error((await r.json().catch(() => ({}))).error || `${r.status} ${r.statusText}`); }
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
